@@ -1711,715 +1711,701 @@ function CalendarioCompras({grupos, sheetsUrl}){
   );
 }
 
+// ===== ABA PEDIDOS v2 (gerado por patch_pedidos.py) =====
+// ---------- Helpers de imagem da cotação ----------
+const STORAGE_FORN_V1 = "fornecedores_extra_v1"; // fornecedores cadastrados por você
+const LIMITE_COBRAR_DIAS = 5; // passou disso sem faturar = cobrar o fornecedor
+// telefone da planilha -> número para o WhatsApp (só dígitos, com 55 na frente)
+function zapNumero(t){
+  let d = String(t || "").replace(/\D/g, "");
+  if(!d) return "";
+  if(!d.startsWith("55") && (d.length === 10 || d.length === 11)) d = "55" + d;
+  return d;
+}
+const PREVIEW_CACHE = {}; // _gid -> objectURL (prévia imediata nesta sessão)
+
+function driveId(url){
+  const s = String(url || "");
+  const m = s.match(/\/d\/([a-zA-Z0-9_-]{10,})/) || s.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+  return m ? m[1] : "";
+}
+function cotacaoId(g){
+  const a = g.cotacaoArquivo;
+  return (a && a.id) || driveId(a && a.url) || driveId(g.linkCotacao);
+}
+function cotacaoLink(g){
+  return (g.cotacaoArquivo && g.cotacaoArquivo.url) || g.linkCotacao || "";
+}
+function comprimirImagem(file, maxW = 1600, q = 0.85){
+  return new Promise(resolve => {
+    if(!file.type || !file.type.startsWith("image/")){ resolve(file); return; }
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const sc = Math.min(1, maxW / img.width);
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * sc);
+      c.height = Math.round(img.height * sc);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      c.toBlob(b => {
+        URL.revokeObjectURL(url);
+        if(!b || b.size >= file.size){ resolve(file); return; }
+        resolve(new File([b], (file.name || "cotacao").replace(/\.\w+$/, "") + ".jpg", {type: "image/jpeg"}));
+      }, "image/jpeg", q);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
+    img.src = url;
+  });
+}
+
+function CotacaoImagem({g, maxHeight = 480, onZoom}){
+  const [step, setStep] = useState(0);
+  const id = cotacaoId(g);
+  const link = cotacaoLink(g);
+  let src = PREVIEW_CACHE[g._gid] || "";
+  if(!src && id){
+    if(step === 0) src = `https://drive.google.com/thumbnail?id=${id}&sz=w1400`;
+    else if(step === 1) src = `https://lh3.googleusercontent.com/d/${id}=w1400`;
+  }
+  if(!src && !id && step === 0 && /\.(png|jpe?g|webp|gif)(\?|$)/i.test(link)) src = link;
+  if(!src){
+    return (
+      <div style={{border:"1px dashed #334155",borderRadius:10,padding:"28px 14px",textAlign:"center",color:"#64748b",fontSize:12,background:"#0a0a0a"}}>
+        🖼️ Sem imagem da cotação
+        {link && <div style={{marginTop:8}}><a href={link} target="_blank" rel="noreferrer" style={{color:"#4ade80",fontWeight:700}}>Abrir arquivo ↗</a></div>}
+      </div>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt="Cotação"
+      onError={() => setStep(s => s + 1)}
+      onClick={() => onZoom && onZoom(src)}
+      title="Clique para ampliar"
+      style={{width:"100%",maxHeight,objectFit:"contain",objectPosition:"top left",background:"#fff",borderRadius:8,border:"1px solid #2a2a2a",cursor:onZoom?"zoom-in":"default",display:"block"}}
+    />
+  );
+}
+
+// ---------- Vínculo da NF (com sugestões da aba NF-e) ----------
+function NfLinker({g, nfs, onSave, navegarParaNF}){
+  const [draft, setDraft] = useState(g.nf || "");
+  const [ed, setEd] = useState(false);
+  useEffect(() => { setDraft(g.nf || ""); }, [g.nf]);
+
+  const forn = String(g.fornecedor || "").toUpperCase().split(/\s+/)[0] || "";
+  const pend = (nfs || []).filter(n => !n.chegou);
+  const doForn = pend.filter(n => forn && String(n.emitente || "").toUpperCase().includes(forn));
+  const lista = doForn.length ? doForn : pend;
+  const nfVinc = g.nf ? (nfs || []).find(n => String(n.numero || "").trim() === g.nf.trim() || String(n.numero || "").split("/")[0].trim() === g.nf.split("/")[0].trim()) : null;
+  const listId = "nfs-" + String(g._gid).replace(/\./g, "_");
+
+  const salvar = (v) => { onSave(v.trim()); setEd(false); };
+
+  if(g.nf && !ed){
+    return (
+      <div style={{display:"flex",gap:4,alignItems:"center",flexWrap:"wrap"}}>
+        <button onClick={() => navegarParaNF(g.nf.trim())} title="Abrir esta NF na aba NF-e"
+          style={{background:nfVinc?"#0c2a3a":"#141414",border:`1px solid ${nfVinc?"#0891b2":"#334155"}`,borderRadius:6,padding:"4px 10px",color:nfVinc?"#67e8f9":"#94a3b8",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>
+          {nfVinc ? "📄" : "🔢"} {g.nf} {nfVinc && <span style={{fontSize:9,color:"#4ade80"}}>✓NF-e</span>} <span style={{fontSize:9,color:"#475569"}}>↗</span>
+        </button>
+        <button onClick={() => setEd(true)} title="Trocar NF" style={{background:"transparent",border:"1px solid #1a2a3a",borderRadius:5,padding:"2px 6px",color:"#64748b",fontSize:10,cursor:"pointer"}}>✏️</button>
+        <button onClick={() => salvar("")} title="Desvincular NF" style={{background:"transparent",border:"1px solid #3a1a1a",borderRadius:5,padding:"2px 6px",color:"#cc0000",fontSize:10,cursor:"pointer"}}>✕</button>
+      </div>
+    );
+  }
+  return (
+    <div style={{display:"flex",gap:4,alignItems:"center"}}>
+      <input list={listId} autoFocus={ed} value={draft} onChange={e => setDraft(e.target.value)}
+        placeholder="Nº da NF..."
+        onKeyDown={e => { if(e.key === "Enter") salvar(draft); if(e.key === "Escape"){ setDraft(g.nf || ""); setEd(false); } }}
+        style={{background:"#0a0a0a",border:"1px solid #0891b2",borderRadius:5,padding:"5px 8px",color:"#67e8f9",fontSize:12,width:130}}/>
+      <datalist id={listId}>
+        {lista.map(n => <option key={n.id || n.numero} value={n.numero}>{`${n.emitente || ""} · ${n.valor || ""}`}</option>)}
+      </datalist>
+      <button onClick={() => salvar(draft)} style={{background:"#164e63",border:"1px solid #0891b2",borderRadius:5,padding:"5px 9px",color:"#a5f3fd",fontSize:11,fontWeight:700,cursor:"pointer"}}>🔗 Vincular</button>
+    </div>
+  );
+}
+
+// ---------- Aba Pedidos ----------
 function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, highlightPedido, onHighlightPedidoDone, onChegouApply}) {
   const [grupos, setGrupos] = useState([]);
-  const loadedRef = useRef(false); // ← APENAS UMA DECLARAÇÃO (bug corrigido)
+  const loadedRef = useRef(false);
   const [syncPed, setSyncPed] = useState("idle");
   const [solicitacoes, setSolicitacoes] = useState([]);
   const solLoaded = useRef(false);
-  const [sub, setSub] = useState("abertos");
+  const [sub, setSub] = useState("pendentes");
   const [search, setSearch] = useState("");
-  const [expandidos, setExpandidos] = useState({});
+  const [zoomSrc, setZoomSrc] = useState(null);
   const [showModal, setShowModal] = useState(false);
   const [modalForn, setModalForn] = useState("");
-  const [modalData, setModalData] = useState(today());
-  const [modalLink, setModalLink] = useState("");
   const [modalNum, setModalNum] = useState("");
-  const [modalTexto, setModalTexto] = useState("");
-  const [modalPreview, setModalPreview] = useState([]);
+  const [modalValor, setModalValor] = useState("");
   const [modalFile, setModalFile] = useState(null);
+  const [modalPrevUrl, setModalPrevUrl] = useState("");
   const [uploadingCotacao, setUploadingCotacao] = useState(false);
-  const [novaSol, setNovaSol] = useState({cod:"", descricao:"", data:""});
+  const [extras, setExtras] = useState([]);
+  const extrasLoaded = useRef(false);
+  const [busca, setBusca] = useState("");
+  const [showNovoForn, setShowNovoForn] = useState(false);
+  const [novoForn, setNovoForn] = useState({empresa: "", vendedor: "", telefone: "", fatMin: ""});
   const [toast, setToast] = useState(null);
-  const showToast = (m) => { setToast(m); setTimeout(()=>setToast(null),3500); };
+  const showToast = (m) => { setToast(m); setTimeout(() => setToast(null), 3500); };
   const pedStatus = useAutoSave(STORAGE_PED_V2, grupos);
   const solStatus = useAutoSave(STORAGE_SOL_V2, solicitacoes);
-  useAutoCloudSync(STORAGE_PED_V2,sheetsUrl,setGrupos);
-  useAutoCloudSync(STORAGE_SOL_V2,sheetsUrl,setSolicitacoes);
-  const pedidoRefs=useRef({});
+  useAutoCloudSync(STORAGE_PED_V2, sheetsUrl, setGrupos);
+  useAutoCloudSync(STORAGE_SOL_V2, sheetsUrl, setSolicitacoes);
+  useAutoCloudSync(STORAGE_FORN_V1, sheetsUrl, setExtras);
+  const pedidoRefs = useRef({});
 
-  useEffect(()=>{
-    if(!onChegouApply)return;
-    setGrupos(prev=>prev.map(g=>{
-      const gBase=(g.nf||"").split("/")[0].trim();
-      return gBase===onChegouApply.nfBase?{...g,chegouDia:onChegouApply.chegou}:g;
+  const isAprovado = (g) => !!(g.dataAprovacao || g.numeroPedido || g.faturouDia || g.nf);
+
+  useEffect(() => {
+    if(!onChegouApply) return;
+    setGrupos(prev => prev.map(g => {
+      const gBase = (g.nf || "").split("/")[0].trim();
+      return gBase === onChegouApply.nfBase ? {...g, chegouDia: onChegouApply.chegou} : g;
     }));
-  },[onChegouApply]);
+  }, [onChegouApply]);
 
-  const nfMatch=(nfA,nfB)=>{
-    if(!nfA||!nfB)return false;
-    const a=nfA.split("/")[0].trim();
-    const b=nfB.split("/")[0].trim();
-    return a===b;
+  const nfMatch = (nfA, nfB) => {
+    if(!nfA || !nfB) return false;
+    return nfA.split("/")[0].trim() === nfB.split("/")[0].trim();
   };
 
-  useEffect(()=>{
-    if(!highlightPedido)return;
-    const g=grupos.find(x=>x.nf&&nfMatch(x.nf,highlightPedido));
-    if(g){
-      setSub(g.chegouDia?"finalizados":"abertos");
-      setSearch(highlightPedido);
-    } else {
-      setSearch(highlightPedido);
-    }
-  },[highlightPedido,grupos]);
+  useEffect(() => {
+    if(!highlightPedido) return;
+    const g = grupos.find(x => x.nf && nfMatch(x.nf, highlightPedido));
+    if(g) setSub(g.chegouDia ? "recebidos" : (isAprovado(g) ? "aprovados" : "pendentes"));
+    setSearch(highlightPedido);
+  }, [highlightPedido, grupos]);
 
-  useEffect(()=>{
-    if(!highlightPedido)return;
-    if(search!==highlightPedido)return;
-    let r1,r2;
-    r1=requestAnimationFrame(()=>{
-      r2=requestAnimationFrame(()=>{
-        const g=grupos.find(x=>x.nf&&nfMatch(x.nf,highlightPedido));
+  useEffect(() => {
+    if(!highlightPedido) return;
+    if(search !== highlightPedido) return;
+    let r1, r2;
+    r1 = requestAnimationFrame(() => {
+      r2 = requestAnimationFrame(() => {
+        const g = grupos.find(x => x.nf && nfMatch(x.nf, highlightPedido));
         if(g){
-          const el=pedidoRefs.current[g._gid];
+          const el = pedidoRefs.current[g._gid];
           if(el){
-            el.scrollIntoView({behavior:"smooth",block:"center"});
+            el.scrollIntoView({behavior: "smooth", block: "center"});
             el.classList.remove("nf-highlight");
             void el.offsetWidth;
             el.classList.add("nf-highlight");
           }
-          setExpandidos(prev=>({...prev,[g._gid]:true}));
         }
       });
     });
-    return()=>{cancelAnimationFrame(r1);if(r2)cancelAnimationFrame(r2);};
-  },[search,highlightPedido]);
+    return () => { cancelAnimationFrame(r1); if(r2) cancelAnimationFrame(r2); };
+  }, [search, highlightPedido]);
 
-  const catalogo = React.useMemo(()=>{
-    const m={};
-    PLANILHA_DATA.pedidos.forEach(p=>{if(p.cod&&p.descricao)m[String(p.cod)]=p.descricao;});
-    return m;
-  },[]);
-
-  useEffect(()=>{
-    loadedRef.current=false;
+  useEffect(() => {
+    loadedRef.current = false;
     async function init(){
       if(sheetsUrl){
         setSyncPed("syncing");
-        const cloud=await cloudLoad(STORAGE_PED_V2);
-        if(cloud&&cloud.length>0){loadedRef.current=true;setGrupos(cloud);setSyncPed("ok");setTimeout(()=>setSyncPed("idle"),2500);return;}
+        const cloud = await cloudLoad(STORAGE_PED_V2);
+        if(cloud && cloud.length > 0){ loadedRef.current = true; setGrupos(cloud); setSyncPed("ok"); setTimeout(() => setSyncPed("idle"), 2500); return; }
       }
-      try{const s=localStorage.getItem(STORAGE_PED_V2);if(s){const d=JSON.parse(s);if(d&&d.length>0){loadedRef.current=true;setGrupos(d);return;}}}catch{}
-      loadedRef.current=true;
+      try{ const s = localStorage.getItem(STORAGE_PED_V2); if(s){ const d = JSON.parse(s); if(d && d.length > 0){ loadedRef.current = true; setGrupos(d); return; } } }catch{}
+      loadedRef.current = true;
       setSyncPed("idle");
     }
     async function initSol(){
-      if(sheetsUrl){const c=await cloudLoad(STORAGE_SOL_V2);if(c){solLoaded.current=true;setSolicitacoes(c);return;}}
-      try{const s=localStorage.getItem(STORAGE_SOL_V2);if(s){solLoaded.current=true;setSolicitacoes(JSON.parse(s));return;}}catch{}
-      solLoaded.current=true;setSolicitacoes(PLANILHA_DATA.solicitacoes||[]);
+      if(sheetsUrl){ const c = await cloudLoad(STORAGE_SOL_V2); if(c){ solLoaded.current = true; setSolicitacoes(c); return; } }
+      try{ const s = localStorage.getItem(STORAGE_SOL_V2); if(s){ solLoaded.current = true; setSolicitacoes(JSON.parse(s)); return; } }catch{}
+      solLoaded.current = true; setSolicitacoes(PLANILHA_DATA.solicitacoes || []);
     }
-    init();initSol();
-  },[sheetsUrl]);
+    init(); initSol();
+  }, [sheetsUrl]);
 
-  useEffect(()=>{
-    if(!loadedRef.current)return;
-    if(grupos.length===0)return;
-    try{localStorage.setItem(STORAGE_PED_V2,JSON.stringify(grupos));}catch{}
-    if(sheetsUrl)cloudSave(STORAGE_PED_V2,grupos);
-  },[grupos]);
+  useEffect(() => {
+    if(!loadedRef.current) return;
+    if(grupos.length === 0) return;
+    try{ localStorage.setItem(STORAGE_PED_V2, JSON.stringify(grupos)); }catch{}
+    if(sheetsUrl) cloudSave(STORAGE_PED_V2, grupos);
+  }, [grupos]);
 
-  useEffect(()=>{
-    if(!solLoaded.current)return;
-    try{localStorage.setItem(STORAGE_SOL_V2,JSON.stringify(solicitacoes));}catch{}
-    if(sheetsUrl)cloudSave(STORAGE_SOL_V2,solicitacoes);
-  },[solicitacoes]);
+  useEffect(() => {
+    if(!solLoaded.current) return;
+    try{ localStorage.setItem(STORAGE_SOL_V2, JSON.stringify(solicitacoes)); }catch{}
+    if(sheetsUrl) cloudSave(STORAGE_SOL_V2, solicitacoes);
+  }, [solicitacoes]);
 
-  function parsarItens(raw){
-    raw=raw.replace(/__ABRIR PDF__/gi,'').replace(/[🟢🔴🟠🟡⚫⚪🔵🟣✅❌⚠️]/g,'').trim();
-    const items=[];
-    for(const line of raw.split('\n').map(l=>l.trim()).filter(Boolean)){
-      const cols=line.split('\t');
-      if(cols.length>=2){const cod=cols[0]?.trim()||'',desc=cols[1]?.trim()||'',qtd=cols[2]?.trim()||'',sal=cols[3]?.trim()||'';if(cod&&desc)items.push({cod,descricao:desc,qtdSugerida:qtd,saldoEstoque:sal});continue;}
-      const m=line.match(/^(\d{3,6})\s+(.+)/);
-      if(m)items.push({cod:m[1],descricao:m[2].trim(),qtdSugerida:'',saldoEstoque:''});
+  useEffect(() => {
+    extrasLoaded.current = false;
+    (async () => {
+      let d = null;
+      if(sheetsUrl) d = await cloudLoad(STORAGE_FORN_V1);
+      if(!Array.isArray(d)){ try{ const sv = localStorage.getItem(STORAGE_FORN_V1); if(sv) d = JSON.parse(sv); }catch{} }
+      if(Array.isArray(d)) setExtras(d);
+      extrasLoaded.current = true;
+    })();
+  }, [sheetsUrl]);
+  useEffect(() => {
+    if(!extrasLoaded.current) return;
+    try{ localStorage.setItem(STORAGE_FORN_V1, JSON.stringify(extras)); }catch{}
+    if(sheetsUrl) cloudSave(STORAGE_FORN_V1, extras);
+  }, [extras]);
+
+  // lista única de fornecedores (planilha + cadastrados), em ordem alfabética
+  const todosForn = (() => {
+    const base = PLANILHA_DATA.contatos.map(c => ({...c, key: "c" + c.cod}));
+    const nomes = new Set(base.map(c => String(c.empresa).toUpperCase()));
+    const ext = extras.filter(e => e && e.empresa && !nomes.has(String(e.empresa).toUpperCase()))
+      .map(e => ({cod: "x", key: "x" + e.empresa, empresa: e.empresa, vendedor: e.vendedor || "", telefone: e.telefone || "", fatMin: e.fatMin || "", extra: true}));
+    return [...base, ...ext].sort((a, b) => String(a.empresa).localeCompare(String(b.empresa), "pt-BR"));
+  })();
+  const fornGrid = todosForn.filter(c => {
+    if(c.cod === 0) return false;
+    const q = busca.trim().toLowerCase();
+    return !q || String(c.empresa).toLowerCase().includes(q) || String(c.vendedor || "").toLowerCase().includes(q);
+  });
+  const salvarNovoForn = () => {
+    const nome = novoForn.empresa.trim().toUpperCase();
+    if(!nome){ showToast("⚠️ Informe o nome do fornecedor"); return; }
+    const ja = todosForn.find(c => String(c.empresa).toUpperCase() === nome);
+    if(!ja) setExtras(prev => [...prev, {empresa: nome, vendedor: novoForn.vendedor.trim(), telefone: novoForn.telefone.trim(), fatMin: novoForn.fatMin.trim()}]);
+    setModalForn(ja ? ja.empresa : nome);
+    setNovoForn({empresa: "", vendedor: "", telefone: "", fatMin: ""});
+    setShowNovoForn(false); setBusca("");
+    showToast(ja ? "Esse fornecedor já existe — selecionado" : `✅ ${nome} cadastrado e selecionado`);
+  };
+  const removerForn = (c) => {
+    if(confirm(`Remover o fornecedor ${c.empresa} da lista?`)) setExtras(prev => prev.filter(e => String(e.empresa).toUpperCase() !== String(c.empresa).toUpperCase()));
+  };
+
+  // ----- criar pedido (com print da cotação) -----
+  const resetModal = () => {
+    if(modalPrevUrl) URL.revokeObjectURL(modalPrevUrl);
+    setShowModal(false); setBusca(""); setShowNovoForn(false); setModalForn(""); setModalNum(""); setModalValor(""); setModalFile(null); setModalPrevUrl("");
+  };
+  const escolherCotacao = async (file) => {
+    if(!file) return;
+    if(!["application/pdf", "image/png", "image/jpeg", "image/webp"].includes(file.type)){
+      showToast("⚠️ Anexe uma imagem (PNG/JPG/WEBP) ou PDF"); return;
     }
-    return items;
-  }
-
-  const criarGrupo=async()=>{
-    if(!modalForn.trim()){showToast("⚠️ Informe o fornecedor!");return;}
+    const f = await comprimirImagem(file);
+    if(f.size > 10 * 1024 * 1024){ showToast("⚠️ O arquivo deve ter no máximo 10 MB"); return; }
+    if(modalPrevUrl) URL.revokeObjectURL(modalPrevUrl);
+    setModalFile(f);
+    setModalPrevUrl(f.type.startsWith("image/") ? URL.createObjectURL(f) : "");
+  };
+  const colarCotacao = (e) => {
+    const item = [...(e.clipboardData?.items || [])].find(x => x.kind === "file");
+    if(item){ const file = item.getAsFile(); if(file){ e.preventDefault(); escolherCotacao(file); } }
+  };
+  const criarGrupo = async () => {
+    if(!modalForn.trim()){ showToast("⚠️ Informe o fornecedor!"); return; }
     setUploadingCotacao(true);
     try{
-      let link=modalLink.trim();
-      let arquivo=null;
+      const gid = Date.now() + Math.random();
+      let link = "", arquivo = null;
       if(modalFile){
-        if(!sheetsUrl){showToast("⚠️ Conecte a nuvem antes de anexar a cotação");return;}
-        const uploaded=await cloudUpload(modalFile);
-        link=uploaded.url;
-        arquivo={id:uploaded.id,name:uploaded.name,mimeType:uploaded.mimeType,url:uploaded.url};
+        if(!sheetsUrl){ showToast("⚠️ Conecte a nuvem antes de anexar a cotação"); return; }
+        const up = await cloudUpload(modalFile);
+        link = up.url;
+        arquivo = {id: up.id, name: up.name, mimeType: up.mimeType, url: up.url};
+        if(modalFile.type.startsWith("image/")) PREVIEW_CACHE[gid] = URL.createObjectURL(modalFile);
       }
-      const novo={
-        _gid:Date.now()+Math.random(),
-        fornecedor:modalForn.trim(),
-        dataPedido:modalData,
-        numCotacao:modalNum.trim(),
-        linkCotacao:link,
-        cotacaoArquivo:arquivo,
-        numeroPedido:"",
-        dataAprovacao:"",
-        faturouDia:"",
-        nf:"",
-        chegouDia:"",
-        valor:"",
-        itens:modalPreview
+      const novo = {
+        _gid: gid,
+        fornecedor: modalForn.trim(),
+        dataPedido: today(),
+        numCotacao: modalNum.trim(),
+        linkCotacao: link,
+        cotacaoArquivo: arquivo,
+        numeroPedido: "", dataAprovacao: "", faturouDia: "", nf: "", chegouDia: "",
+        valor: modalValor.trim(), obs: "", itens: []
       };
-      setGrupos(prev=>[novo,...prev]);
-      setShowModal(false);setModalForn("");setModalData(today());setModalLink("");setModalNum("");setModalTexto("");setModalPreview([]);setModalFile(null);
-      showToast(`✅ Cotação anexada — ${novo.fornecedor} está pendente de faturamento`);
+      setGrupos(prev => [novo, ...prev]);
+      resetModal();
+      setSub("pendentes");
+      showToast(`✅ Cotação de ${novo.fornecedor} anexada — pendente de aprovação`);
     }catch(err){
       showToast("❌ Não foi possível anexar a cotação");
-    }finally{setUploadingCotacao(false);}
-  };
-  const escolherCotacao=(file)=>{
-    if(!file)return;
-    if(!["application/pdf","image/png","image/jpeg","image/webp"].includes(file.type)){
-      showToast("⚠️ Anexe PDF, JPG, PNG ou WEBP");return;
-    }
-    if(file.size>10*1024*1024){showToast("⚠️ O arquivo deve ter no máximo 10 MB");return;}
-    setModalFile(file);
-  };
-  const colarCotacao=(e)=>{
-    const item=[...(e.clipboardData?.items||[])].find(x=>x.kind==="file");
-    if(item){const file=item.getAsFile();if(file){e.preventDefault();escolherCotacao(file);}}
+    }finally{ setUploadingCotacao(false); }
   };
 
-  const updG=(gid,field,value)=>{
-    setGrupos(prev=>prev.map(g=>g._gid===gid?{...g,[field]:value}:g));
-    if(field==="chegouDia"){
-      const g=grupos.find(x=>x._gid===gid);
-      if(g&&g.nf){
-        const nfBase=g.nf.split("/")[0].trim();
-        if(setNfs)setNfs(prev=>prev.map(n=>{
-          const nBase=n.numero.split("/")[0].trim();
-          return nBase===nfBase?{...n,chegou:value}:n;
-        }));
-        if(setFretes)setFretes(prev=>prev.map(fr=>{
-          const fBase=(fr.nfAssociada||"").split("/")[0].trim();
-          return fBase===nfBase?{...fr,chegou:value}:fr;
-        }));
+  const trocarImagem = async (gid, file) => {
+    if(!file) return;
+    if(!sheetsUrl){ showToast("⚠️ Conecte a nuvem para anexar a cotação"); return; }
+    try{
+      showToast("⏳ Enviando imagem...");
+      const f = await comprimirImagem(file);
+      const up = await cloudUpload(f);
+      if(f.type.startsWith("image/")) PREVIEW_CACHE[gid] = URL.createObjectURL(f);
+      setGrupos(prev => prev.map(x => x._gid === gid ? {...x, linkCotacao: up.url, cotacaoArquivo: {id: up.id, name: up.name, mimeType: up.mimeType, url: up.url}} : x));
+      showToast("✅ Cotação atualizada");
+    }catch(e){ showToast("❌ Falha ao enviar a imagem"); }
+  };
+
+  const updG = (gid, field, value) => {
+    setGrupos(prev => prev.map(g => g._gid === gid ? {...g, [field]: value} : g));
+    if(field === "chegouDia"){
+      const g = grupos.find(x => x._gid === gid);
+      if(g && g.nf){
+        const nfBase = g.nf.split("/")[0].trim();
+        if(setNfs) setNfs(prev => prev.map(n => n.numero.split("/")[0].trim() === nfBase ? {...n, chegou: value} : n));
+        if(setFretes) setFretes(prev => prev.map(fr => (fr.nfAssociada || "").split("/")[0].trim() === nfBase ? {...fr, chegou: value} : fr));
       }
     }
   };
+  const aprovar = (g) => { updG(g._gid, "dataAprovacao", today()); showToast(`✅ ${g.fornecedor} aprovado — agora vincule a NF`); };
+  const desfazerAprovacao = (g) => updG(g._gid, "dataAprovacao", "");
+  const remover = (g) => { if(confirm(`Remover pedido ${g.fornecedor}?`)) setGrupos(prev => prev.filter(x => x._gid !== g._gid)); };
 
-  const getStatus=(g)=>{
-    if(g.chegouDia)return{label:"✅ Recebido",color:"#4ade80",bg:"#052e16",border:"#16a34a"};
-    const nfVinc=nfs&&g.nf?nfs.find(n=>n.numero.trim()===g.nf.trim()||(n.numero.split("/")[0].trim()===g.nf.split("/")[0].trim())):null;
-    const frVinc=fretes&&g.nf?fretes.find(f=>f.nfAssociada&&f.nfAssociada.trim()===g.nf.trim()):null;
-    if(g.faturouDia&&g.nf)return{label:"📄 Faturado — aguardando chegar",color:"#67e8f9",bg:"#0c2a3a",border:"#0891b2"};
-    if(frVinc)return{label:"🚚 Frete em trânsito",color:"#a78bfa",bg:"#1a0a2a",border:"#7c3aed"};
-    if(nfVinc)return{label:"📄 NF-e vinculada",color:"#67e8f9",bg:"#0c2a3a",border:"#0891b2"};
-    if(g.faturouDia&&!g.nf)return{label:"⚠️ Faturado — falta NF",color:"#f59e0b",bg:"#1c1200",border:"#ca8a04"};
-    if(g.nf&&!g.faturouDia)return{label:"⚠️ NF informada — falta data",color:"#f59e0b",bg:"#1c1200",border:"#ca8a04"};
-    if(g.numeroPedido)return{label:"⏳ Aguard. NF",color:"#f87171",bg:"#1a0000",border:"#cc0000"};
-    if(g.dataAprovacao)return{label:"📤 Aguard. envio pedido",color:"#fb923c",bg:"#1c0a00",border:"#ea580c"};
-    if(g.cotacaoArquivo||g.linkCotacao||g.numCotacao)return{label:"⏳ Pendente de faturamento",color:"#fbbf24",bg:"#1c1200",border:"#ca8a04"};
-    return{label:"⏳ Novo",color:"#555",bg:"#111",border:"#222"};
+  const getStatus = (g) => {
+    if(g.chegouDia) return {label: "✅ Recebido", color: "#4ade80", bg: "#052e16", border: "#16a34a"};
+    const frVinc = fretes && g.nf ? fretes.find(f => f.nfAssociada && f.nfAssociada.trim() === g.nf.trim()) : null;
+    if(g.faturouDia && g.nf) return {label: "📄 Faturado — aguardando chegar", color: "#67e8f9", bg: "#0c2a3a", border: "#0891b2"};
+    if(frVinc) return {label: "🚚 Frete em trânsito", color: "#a78bfa", bg: "#1a0a2a", border: "#7c3aed"};
+    if(g.nf) return {label: "📄 NF vinculada — aguardando chegar", color: "#67e8f9", bg: "#0c2a3a", border: "#0891b2"};
+    if(isAprovado(g)) return {label: "🔗 Aprovado — falta vincular NF", color: "#fb923c", bg: "#1c0a00", border: "#ea580c"};
+    return {label: "🕓 Pendente de aprovação", color: "#fbbf24", bg: "#1c1200", border: "#ca8a04"};
   };
 
-  const alertaChegada=(g)=>{
-    if(g.chegouDia)return null;
-    const fr=fretes&&g.nf?fretes.find(f=>f.nfAssociada&&String(f.nfAssociada).trim()===String(g.nf).trim()):null;
-    const raw=g.previsaoChegada||fr?.previsao;
-    if(!raw)return null;
-    const m=String(raw).match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-    const dt=m?new Date(Number(m[3]),Number(m[2])-1,Number(m[1])):new Date(raw);
-    if(isNaN(dt.getTime()))return null;
-    const hoje=new Date();hoje.setHours(0,0,0,0);dt.setHours(0,0,0,0);
-    const dias=Math.ceil((dt-hoje)/86400000);
-    if(dias<0)return{label:`🚨 Chegada atrasada há ${Math.abs(dias)} dia(s)`,color:"#fca5a5",bg:"#450a0a",border:"#dc2626"};
-    if(dias<=3)return{label:`⚠️ Chegada em ${dias} dia(s)`,color:"#fde68a",bg:"#451a03",border:"#f59e0b"};
+  const alertaChegada = (g) => {
+    if(g.chegouDia) return null;
+    const fr = fretes && g.nf ? fretes.find(f => f.nfAssociada && String(f.nfAssociada).trim() === String(g.nf).trim()) : null;
+    const raw = g.previsaoChegada || fr?.previsao;
+    if(!raw) return null;
+    const m = String(raw).match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+    const dt = m ? new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1])) : new Date(raw);
+    if(isNaN(dt.getTime())) return null;
+    const hoje = new Date(); hoje.setHours(0, 0, 0, 0); dt.setHours(0, 0, 0, 0);
+    const dias = Math.ceil((dt - hoje) / 86400000);
+    if(dias < 0) return {label: `🚨 Chegada atrasada há ${Math.abs(dias)} dia(s)`, color: "#fca5a5", bg: "#450a0a", border: "#dc2626"};
+    if(dias <= 3) return {label: `⚠️ Chegada em ${dias} dia(s)`, color: "#fde68a", bg: "#451a03", border: "#f59e0b"};
     return null;
   };
-  const dataInicioCotacao=(g)=>g.dataPedido||g.dataSolicitacao||g.dataCadastro||null;
-  const tCot=(g)=>{const inicio=dataInicioCotacao(g);if(!inicio)return null;if(g.faturouDia)return diffDays(inicio,g.faturouDia);return diasAberto(inicio);};
-  const tFat=(g)=>{const inicio=dataInicioCotacao(g);if(!inicio)return null;if(g.faturouDia)return diffDays(inicio,g.faturouDia);return diasAberto(inicio);};
-  const tEnt=(g)=>{if(!g.faturouDia)return null;if(g.chegouDia)return diffDays(g.faturouDia,g.chegouDia);return diasAberto(g.faturouDia);};
 
-  const abertos=grupos.filter(g=>(!g.faturouDia||!g.nf)&&!g.chegouDia);
-  const aguardando=grupos.filter(g=>!!g.faturouDia&&!!g.nf&&!g.chegouDia);
-  const finalizados=grupos.filter(g=>!!g.chegouDia);
-  const temposFaturamento=grupos.filter(g=>dataInicioCotacao(g)&&g.faturouDia).map(g=>Math.max(0,diffDays(dataInicioCotacao(g),g.faturouDia)));
-  const mediaFaturamento=temposFaturamento.length?Math.round((temposFaturamento.reduce((a,b)=>a+b,0)/temposFaturamento.length)*10)/10:null;
-  const mediaPorFornecedor=(fornecedor)=>{
-    const nome=String(fornecedor||"").trim().toLowerCase();
-    const tempos=grupos.filter(g=>String(g.fornecedor||"").trim().toLowerCase()===nome&&dataInicioCotacao(g)&&g.faturouDia).map(g=>Math.max(0,diffDays(dataInicioCotacao(g),g.faturouDia)));
-    return tempos.length?Math.round((tempos.reduce((a,b)=>a+b,0)/tempos.length)*10)/10:null;
+  const dataInicio = (g) => g.dataPedido || g.dataSolicitacao || g.dataCadastro || null;
+  const mediaPorFornecedor = (fornecedor) => {
+    const nome = String(fornecedor || "").trim().toLowerCase();
+    const tempos = grupos.filter(g => String(g.fornecedor || "").trim().toLowerCase() === nome && dataInicio(g) && g.faturouDia).map(g => Math.max(0, diffDays(dataInicio(g), g.faturouDia)));
+    return tempos.length ? Math.round((tempos.reduce((a, b) => a + b, 0) / tempos.length) * 10) / 10 : null;
   };
-  const listaAtual=sub==="abertos"?abertos:(sub==="aguardando"?aguardando:finalizados);
-  const filtrados=listaAtual.filter(g=>{
-    if(!search)return true;
-    const s=search.toLowerCase();
-    const nfBase=(g.nf||"").split("/")[0].trim();
-    const searchBase=search.split("/")[0].trim();
-    return(
-      g.fornecedor?.toLowerCase().includes(s)||
-      (g.numeroPedido||"").includes(s)||
-      (g.nf||"").includes(s)||
-      nfBase===searchBase||
-      (g.numCotacao||"").includes(s)
+
+  // tempo parado sem faturar (conta a partir da aprovação; se não tiver, da data da cotação)
+  const semFaturar = (g) => {
+    const base = g.dataAprovacao || dataInicio(g);
+    if(!base) return null;
+    const fim = g.faturouDia || g.chegouDia;
+    if(fim) return {dias: Math.max(0, diffDays(base, fim) || 0), fechado: true};
+    return {dias: Math.max(0, diasAberto(base) || 0), fechado: false};
+  };
+  const pendentes = grupos.filter(g => !g.chegouDia && !isAprovado(g));
+  const aprovados = grupos.filter(g => !g.chegouDia && isAprovado(g));
+  const recebidos = grupos.filter(g => !!g.chegouDia);
+  const listaAtual = sub === "pendentes" ? pendentes : (sub === "aprovados" ? aprovados : recebidos);
+  const filtrados = listaAtual.filter(g => {
+    if(!search) return true;
+    const s = search.toLowerCase();
+    const nfBase = (g.nf || "").split("/")[0].trim();
+    const searchBase = search.split("/")[0].trim();
+    return (
+      g.fornecedor?.toLowerCase().includes(s) ||
+      (g.numeroPedido || "").includes(s) ||
+      (g.nf || "").includes(s) ||
+      nfBase === searchBase ||
+      (g.numCotacao || "").includes(s)
     );
   });
 
-  const addSol=()=>{
-    if(!novaSol.cod.trim())return;
-    const desc=novaSol.descricao||catalogo[novaSol.cod.trim()]||"⚠️ CÓDIGO NÃO CADASTRADO";
-    setSolicitacoes(prev=>[{...novaSol,descricao:desc,resposta:"",dataResposta:""},...prev]);
-    setNovaSol({cod:"",descricao:"",data:""});
+  const paraCobrar = aprovados.filter(g => { const x = semFaturar(g); return x && !x.fechado && x.dias > LIMITE_COBRAR_DIAS; })
+    .sort((a, b) => semFaturar(b).dias - semFaturar(a).dias);
+  const filtradosOrd = sub === "aprovados"
+    ? [...filtrados].sort((a, b) => { const x = semFaturar(a), y = semFaturar(b); return (y && !y.fechado ? y.dias : -1) - (x && !x.fechado ? x.dias : -1); })
+    : filtrados;
+  // ----- WhatsApp: acha o contato do fornecedor e monta a mensagem de cobrança -----
+  const normNome = (x) => String(x || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const acharContato = (g) => {
+    const n = normNome(g.fornecedor);
+    if(!n) return null;
+    const lista = todosForn.filter(c => c.cod !== 0 && normNome(c.empresa));
+    return lista.find(c => normNome(c.empresa) === n)
+      || [...lista].sort((a, b) => normNome(b.empresa).length - normNome(a.empresa).length).find(c => n.includes(normNome(c.empresa)))
+      || null;
   };
-  const updSol=(i,f,v)=>setSolicitacoes(prev=>prev.map((s,idx)=>idx===i?{...s,[f]:v}:s));
+  const msgCobranca = (g, c) => {
+    const nome = String(c.vendedor || "").trim().split(/\s+/)[0];
+    const sf = semFaturar(g);
+    const ped = g.numeroPedido ? `o pedido nº ${g.numeroPedido}` : "o nosso pedido";
+    const aprov = g.dataAprovacao ? ` aprovado em ${g.dataAprovacao}` : "";
+    const valor = /^R\$/.test(String(g.valor || "")) ? ` (${g.valor})` : "";
+    const dias = sf && !sf.fechado && sf.dias > 0 ? ` Já faz ${sf.dias} ${sf.dias === 1 ? "dia" : "dias"} e ainda não recebemos o faturamento.` : "";
+    return `Olá${nome ? ", " + nome : ""}, tudo bem? 😊 Aqui é o Leandro, da Master EPI.\n\nPassando para saber sobre ${ped}${aprov}${valor}.${dias} Poderia verificar e nos informar a previsão de faturamento?\n\nAgradeço desde já a atenção e a parceria! 🙏`;
+  };
+  const botaoZap = (g, compacto) => {
+    const c = acharContato(g);
+    const num = c ? zapNumero(c.telefone) : "";
+    if(!num) return <span title="Sem telefone cadastrado para este fornecedor" style={{color: "#64748b", fontSize: 11, border: "1px dashed #334155", borderRadius: 6, padding: "4px 8px", whiteSpace: "nowrap"}}>{compacto ? "💬 ?" : "💬 sem telefone"}</span>;
+    const sf = semFaturar(g);
+    const cobrar = !!sf && !sf.fechado && sf.dias > LIMITE_COBRAR_DIAS;
+    const href = `https://wa.me/${num}?text=${encodeURIComponent(msgCobranca(g, c))}`;
+    const quem = String(c.vendedor || "").trim().split(/\s+/)[0];
+    return (
+      <a href={href} target="_blank" rel="noreferrer" title={`Abrir WhatsApp de ${c.empresa}${c.vendedor ? " (" + c.vendedor + ")" : ""} com mensagem pronta`}
+        style={{background: cobrar || compacto ? "#16a34a" : "#0f2a18", border: "1px solid #22c55e", borderRadius: 6, padding: compacto ? "2px 8px" : "6px 12px", color: cobrar || compacto ? "#fff" : "#86efac", fontWeight: 800, fontSize: compacto ? 11 : 12, textDecoration: "none", whiteSpace: "nowrap", display: "inline-block"}}>
+        💬 {compacto ? "WhatsApp" : (cobrar ? "Cobrar no WhatsApp" : "Perguntar no WhatsApp")}{!compacto && quem ? ` · ${quem}` : ""}
+      </a>
+    );
+  };
+  const iSt = {background: "#0a0a0a", border: "1px solid #2a2a2a", borderRadius: 6, padding: "6px 9px", color: "#e2e8f0", fontSize: 12};
+  const campo = (label, child) => (
+    <div style={{display: "flex", flexDirection: "column", gap: 3}}>
+      <span style={{fontSize: 9, color: "#64748b", textTransform: "uppercase", letterSpacing: 0.5}}>{label}</span>
+      {child}
+    </div>
+  );
 
-  const iSt={background:"transparent",border:"1px solid #2a2a2a",borderRadius:5,padding:"4px 7px",color:"#e2e8f0",fontSize:12};
-
-  const CotacaoBadge=({g})=>{
-    const[editLink,setEditLink]=useState(false);
-    const[draftLink,setDraftLink]=useState(g.linkCotacao||"");
-    const[editNum,setEditNum]=useState(false);
-    const[draftNum,setDraftNum]=useState(g.numCotacao||"");
-
-    if(!g.numCotacao&&!g.linkCotacao){
-      return(
-        <button onClick={()=>setEditNum(true)} style={{background:"transparent",border:"1px dashed #334155",borderRadius:6,padding:"3px 10px",color:"#475569",fontSize:12,cursor:"pointer"}}>
-          + cotação
-        </button>
-      );
-    }
-
-    if(editNum){
-      return(
-        <div style={{display:"flex",gap:4,alignItems:"center"}}>
-          <input autoFocus value={draftNum} onChange={e=>setDraftNum(e.target.value)}
-            placeholder="Nº cotação"
-            onBlur={()=>{updG(g._gid,"numCotacao",draftNum);setEditNum(false);}}
-            onKeyDown={e=>{if(e.key==="Enter"){updG(g._gid,"numCotacao",draftNum);setEditNum(false);}if(e.key==="Escape")setEditNum(false);}}
-            style={{background:"#0a0a0a",border:"1px solid #4f46e5",borderRadius:5,padding:"3px 8px",color:"#a5b4fc",fontSize:12,width:90}}/>
+  // ----- Card: pendente de aprovação (imagem grande) -----
+  const cardPendente = (g) => {
+    const dias = diasAberto(dataInicio(g));
+    const st = getStatus(g);
+    return (
+      <div key={g._gid} ref={el => { if(el) pedidoRefs.current[g._gid] = el; }}
+        style={{background: "#141414", border: "1px solid #ca8a04", borderRadius: 12, marginBottom: 16, padding: 14, display: "flex", gap: 16, flexWrap: "wrap"}}>
+        <div style={{flex: "1 1 340px", maxWidth: 560}}>
+          <CotacaoImagem key={cotacaoId(g) + (PREVIEW_CACHE[g._gid] ? "p" : "")} g={g} maxHeight={560} onZoom={setZoomSrc}/>
         </div>
-      );
-    }
-
-    if(editLink){
-      return(
-        <div style={{display:"flex",gap:4,alignItems:"center"}}>
-          <input autoFocus value={draftLink} onChange={e=>setDraftLink(e.target.value)}
-            placeholder="https://drive.google.com/..."
-            onBlur={()=>{updG(g._gid,"linkCotacao",draftLink);setEditLink(false);}}
-            onKeyDown={e=>{if(e.key==="Enter"){updG(g._gid,"linkCotacao",draftLink);setEditLink(false);}if(e.key==="Escape")setEditLink(false);}}
-            style={{background:"#0a0a0a",border:"1px solid #16a34a",borderRadius:5,padding:"3px 8px",color:"#4ade80",fontSize:12,width:200}}/>
+        <div style={{flex: "1 1 240px", display: "flex", flexDirection: "column", gap: 12, minWidth: 240}}>
+          <div style={{display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap"}}>
+            <div>
+              <div style={{fontWeight: 900, color: "#cc0000", fontSize: 18}}>{g.fornecedor}</div>
+              <div style={{color: "#64748b", fontSize: 12}}>Cotação de {dataInicio(g) || "—"}</div>
+            </div>
+            <span style={{background: st.bg, border: `1px solid ${st.border}`, borderRadius: 6, padding: "4px 10px", color: st.color, fontWeight: 700, fontSize: 11}}>{st.label}</span>
+          </div>
+          <div style={{display: "flex", gap: 10, flexWrap: "wrap"}}>
+            {campo("Valor total", <input value={g.valor || ""} onChange={e => updG(g._gid, "valor", e.target.value)} placeholder="R$ ..." style={{...iSt, color: "#34d399", width: 120}}/>)}
+            {campo("Nº cotação", <input value={g.numCotacao || ""} onChange={e => updG(g._gid, "numCotacao", e.target.value)} placeholder="opcional" style={{...iSt, color: "#a5b4fc", width: 100}}/>)}
+            {dias !== null && campo("Aguardando", <DiasBadge dias={dias}/>)}
+          </div>
+          {campo("Observação", <textarea value={g.obs || ""} onChange={e => updG(g._gid, "obs", e.target.value)} rows={2} placeholder="Ex: prazo, condição, falta item..." style={{...iSt, resize: "vertical", width: "100%", boxSizing: "border-box", fontFamily: "inherit"}}/>)}
+          <div style={{display: "flex", gap: 8, flexWrap: "wrap", marginTop: "auto"}}>
+            <button onClick={() => aprovar(g)} style={{background: "#059669", color: "#fff", border: "none", borderRadius: 8, padding: "10px 22px", cursor: "pointer", fontWeight: 800, fontSize: 14}}>✅ Aprovar</button>
+            <input id={"img-" + String(g._gid).replace(/\./g, "_")} type="file" accept="application/pdf,image/*" style={{display: "none"}} onChange={e => { trocarImagem(g._gid, e.target.files?.[0]); e.target.value = ""; }}/>
+            <label htmlFor={"img-" + String(g._gid).replace(/\./g, "_")} style={{background: "#1e293b", border: "1px solid #475569", borderRadius: 8, padding: "10px 14px", color: "#e2e8f0", fontSize: 12, cursor: "pointer", fontWeight: 600}}>📎 Trocar imagem</label>
+            <button onClick={() => remover(g)} style={{background: "transparent", border: "1px solid #3a1a1a", borderRadius: 8, color: "#cc0000", padding: "10px 12px", cursor: "pointer", fontSize: 12}}>🗑️</button>
+          </div>
         </div>
-      );
-    }
-
-    return(
-      <div style={{display:"flex",gap:4,alignItems:"center"}}>
-        <button onClick={()=>{setDraftNum(g.numCotacao||"");setEditNum(true);}}
-          style={{background:"#1e1b4b",border:"1px solid #4f46e5",borderRadius:6,padding:"3px 10px",color:"#a5b4fc",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>
-          📋 {g.numCotacao||"—"}
-        </button>
-        {g.linkCotacao
-          ?<a href={g.linkCotacao} target="_blank" rel="noreferrer"
-              style={{background:"#052e16",border:"1px solid #16a34a",borderRadius:6,padding:"3px 10px",color:"#4ade80",fontSize:12,fontWeight:700,textDecoration:"none",whiteSpace:"nowrap"}}>
-              📄 PDF ↗
-            </a>
-          :<button onClick={()=>{setDraftLink("");setEditLink(true);}}
-              style={{background:"transparent",border:"1px dashed #16a34a",borderRadius:6,padding:"3px 8px",color:"#4ade80",fontSize:11,cursor:"pointer"}}>
-              + PDF
-            </button>
-        }
       </div>
     );
   };
 
-  const NfField=({g})=>{
-    const[ed,setEd]=useState(false);
-    const[draft,setDraft]=useState(g.nf||"");
-    const nfVinc=nfs&&g.nf?nfs.find(n=>n.numero.trim()===g.nf.trim()):null;
-    const frVinc=fretes&&g.nf?fretes.find(f=>f.nfAssociada&&f.nfAssociada.trim()===g.nf.trim()):null;
-
-    const salvar=(v)=>{
-      updG(g._gid,"nf",v);
-      setEd(false);
-    };
-
-    if(ed){
-      return(
-        <input autoFocus value={draft} onChange={e=>setDraft(e.target.value)}
-          placeholder="Nº NF..."
-          onBlur={()=>salvar(draft)}
-          onKeyDown={e=>{if(e.key==="Enter")salvar(draft);if(e.key==="Escape"){setDraft(g.nf||"");setEd(false);}}}
-          style={{background:"#0a0a0a",border:"1px solid #0891b2",borderRadius:5,padding:"3px 8px",color:"#67e8f9",fontSize:12,width:90}}/>
-      );
-    }
-
-    if(!g.nf){
-      return(
-        <button onClick={()=>{setDraft("");setEd(true);}}
-          style={{background:"transparent",border:"1px dashed #334155",borderRadius:5,padding:"3px 8px",color:"#475569",fontSize:12,cursor:"pointer"}}>
-          + NF
-        </button>
-      );
-    }
-
-    return(
-      <div style={{display:"flex",gap:4,alignItems:"center",flexWrap:"wrap"}}>
-        <button
-          onClick={()=>navegarParaNF(g.nf.trim())}
-          title="Clique para abrir esta NF na aba NF-e"
-          style={{
-            background:nfVinc?"#0c2a3a":"#141414",
-            border:`1px solid ${nfVinc?"#0891b2":"#334155"}`,
-            borderRadius:6,
-            padding:"3px 10px",
-            color:nfVinc?"#67e8f9":"#94a3b8",
-            fontSize:12,
-            fontWeight:700,
-            cursor:"pointer",
-            whiteSpace:"nowrap",
-            display:"flex",
-            alignItems:"center",
-            gap:5,
-          }}
-        >
-          {nfVinc?"📄":"🔢"} {g.nf}
-          {nfVinc&&<span style={{fontSize:9,color:"#4ade80"}}>✓NF-e</span>}
-          <span style={{fontSize:9,color:"#475569",borderLeft:"1px solid #2a2a2a",paddingLeft:5}}>↗</span>
-        </button>
-        <button onClick={()=>{setDraft(g.nf);setEd(true);}}
-          style={{background:"transparent",border:"1px solid #1a2a3a",borderRadius:5,padding:"2px 6px",color:"#334155",fontSize:10,cursor:"pointer"}}
-          title="Editar número da NF">✏️</button>
-        {frVinc&&
-          <span style={{background:"#1a0a2a",border:"1px solid #7c3aed",borderRadius:6,padding:"3px 8px",color:"#a78bfa",fontSize:11,fontWeight:700,whiteSpace:"nowrap"}}>
-            🚚 {frVinc.nf||frVinc.transportadora?.split(" ")[0]}
-          </span>
-        }
+  // ----- Card: aprovado / recebido (imagem média + acompanhamento) -----
+  const cardAprovado = (g) => {
+    const st = getStatus(g);
+    const alerta = alertaChegada(g);
+    const mediaF = mediaPorFornecedor(g.fornecedor);
+    const sf = semFaturar(g);
+    const cobrar = !!sf && !sf.fechado && sf.dias > LIMITE_COBRAR_DIAS;
+    const quase = !!sf && !sf.fechado && !cobrar && sf.dias >= LIMITE_COBRAR_DIAS - 1;
+    return (
+      <div key={g._gid} ref={el => { if(el) pedidoRefs.current[g._gid] = el; }}
+        style={{background: "#141414", border: `${cobrar ? 2 : 1}px solid ${cobrar ? "#dc2626" : st.border}`, borderRadius: 12, marginBottom: 14, padding: 12, display: "flex", gap: 14, flexWrap: "wrap"}}>
+        <div style={{flex: "0 1 260px", minWidth: 200}}>
+          <CotacaoImagem key={cotacaoId(g) + (PREVIEW_CACHE[g._gid] ? "p" : "")} g={g} maxHeight={320} onZoom={setZoomSrc}/>
+        </div>
+        <div style={{flex: "1 1 320px", display: "flex", flexDirection: "column", gap: 10}}>
+          <div style={{display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap"}}>
+            <div>
+              <div style={{fontWeight: 900, color: "#cc0000", fontSize: 16}}>{g.fornecedor}</div>
+              <div style={{color: "#64748b", fontSize: 11}}>
+                Cotação {dataInicio(g) || "—"}{g.dataAprovacao ? ` · Aprovada ${g.dataAprovacao}` : ""}
+                {mediaF !== null && <span style={{color: "#fbbf24", fontWeight: 700}}> · média p/ faturar {mediaF}d</span>}
+              </div>
+            </div>
+            <div style={{display: "flex", gap: 6, flexWrap: "wrap"}}>
+              <span style={{background: st.bg, border: `1px solid ${st.border}`, borderRadius: 6, padding: "4px 10px", color: st.color, fontWeight: 700, fontSize: 11}}>{st.label}</span>
+              {alerta && <span style={{background: alerta.bg, border: `1px solid ${alerta.border}`, borderRadius: 6, padding: "4px 10px", color: alerta.color, fontWeight: 700, fontSize: 11}}>{alerta.label}</span>}
+            </div>
+          </div>
+          <div style={{display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end"}}>
+            {sf && campo(sf.fechado ? "Tempo p/ faturar" : "Parado sem faturar",
+              sf.fechado
+                ? <span style={{background: "#052e16", border: "1px solid #16a34a", borderRadius: 6, padding: "5px 12px", color: "#4ade80", fontWeight: 800, fontSize: 13}}>✅ {sf.dias}d</span>
+                : <span style={{background: cobrar ? "#450a0a" : quase ? "#451a03" : "#0f1f14", border: `1px solid ${cobrar ? "#dc2626" : quase ? "#f59e0b" : "#166534"}`, borderRadius: 6, padding: "5px 12px", color: cobrar ? "#fca5a5" : quase ? "#fde68a" : "#86efac", fontWeight: 800, fontSize: 13, whiteSpace: "nowrap"}}>
+                    {cobrar ? "🚨" : quase ? "⚠️" : "⏱"} {sf.dias} {sf.dias === 1 ? "dia" : "dias"}{cobrar ? " — COBRAR" : ""}
+                  </span>)}
+            {!g.faturouDia && !g.chegouDia && campo("Cobrar fornecedor", botaoZap(g))}
+            {campo("Nº pedido", <input value={g.numeroPedido || ""} onChange={e => updG(g._gid, "numeroPedido", e.target.value)} placeholder="pedido..." style={{...iSt, color: "#a5b4fc", width: 100}}/>)}
+            {campo("Faturou", <ChegouInput value={g.faturouDia} onSave={v => updG(g._gid, "faturouDia", v)}/>)}
+            {campo("NF-e (vincular)", <NfLinker g={g} nfs={nfs} onSave={v => updG(g._gid, "nf", v)} navegarParaNF={navegarParaNF}/>)}
+            {campo("Chegou", <ChegouInput value={g.chegouDia} onSave={v => updG(g._gid, "chegouDia", v)}/>)}
+            {campo("Valor", <input value={g.valor || ""} onChange={e => updG(g._gid, "valor", e.target.value)} placeholder="R$ ..." style={{...iSt, color: "#34d399", width: 105}}/>)}
+          </div>
+          <div style={{display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: "auto"}}>
+            <input value={g.obs || ""} onChange={e => updG(g._gid, "obs", e.target.value)} placeholder="Observação..." style={{...iSt, flex: 1, minWidth: 160, color: "#94a3b8"}}/>
+            {!g.chegouDia && !g.nf && !g.numeroPedido && !g.faturouDia && (
+              <button onClick={() => desfazerAprovacao(g)} style={{background: "transparent", border: "1px solid #334155", borderRadius: 6, color: "#94a3b8", padding: "6px 10px", cursor: "pointer", fontSize: 11}}>↩ Voltar p/ pendente</button>
+            )}
+            <button onClick={() => remover(g)} style={{background: "transparent", border: "1px solid #3a1a1a", borderRadius: 6, color: "#cc0000", padding: "6px 10px", cursor: "pointer", fontSize: 11}}>🗑️</button>
+          </div>
+        </div>
       </div>
     );
   };
 
-  return(
+  const subTabs = [
+    ["pendentes", "🕓 Pendentes de aprovação", pendentes.length, "#fbbf24"],
+    ["aprovados", "🔗 Aprovados / aguardando NF e chegada", aprovados.length, "#67e8f9"],
+    ["recebidos", "✅ Recebidos", recebidos.length, "#4ade80"],
+  ];
+  const msgVazio = sub === "pendentes" ? "Nenhuma cotação pendente de aprovação." : sub === "aprovados" ? "Nenhum pedido aprovado aguardando." : "Nenhum pedido recebido ainda.";
+
+  return (
     <div>
-      {toast&&<div style={{position:"fixed",top:20,right:20,background:"#065f46",color:"#fff",padding:"12px 20px",borderRadius:10,fontWeight:600,fontSize:14,zIndex:998,boxShadow:"0 4px 20px rgba(0,0,0,0.4)"}}>{toast}</div>}
-      {syncPed!=="idle"&&<div style={{display:"flex",alignItems:"center",gap:8,background:syncPed==="syncing"?"#1c1200":"#052e16",border:`1px solid ${syncPed==="syncing"?"#ca8a04":"#16a34a"}`,borderRadius:8,padding:"8px 16px",marginBottom:14,fontSize:12,color:syncPed==="syncing"?"#fbbf24":"#4ade80",fontWeight:600}}><span style={{width:8,height:8,borderRadius:"50%",background:syncPed==="syncing"?"#fbbf24":"#4ade80",display:"inline-block"}}/>{syncPed==="syncing"?"☁️ Carregando pedidos...":"☁️ Sincronizado ✓"}</div>}
+      {toast && <div style={{position: "fixed", top: 20, right: 20, background: "#065f46", color: "#fff", padding: "12px 20px", borderRadius: 10, fontWeight: 600, fontSize: 14, zIndex: 3000, boxShadow: "0 4px 20px rgba(0,0,0,0.4)"}}>{toast}</div>}
+      {zoomSrc && (
+        <div onClick={() => setZoomSrc(null)} style={{position: "fixed", inset: 0, background: "rgba(0,0,0,0.92)", zIndex: 2500, display: "flex", alignItems: "center", justifyContent: "center", padding: 16, cursor: "zoom-out"}}>
+          <img src={zoomSrc} alt="Cotação ampliada" style={{maxWidth: "96vw", maxHeight: "94vh", objectFit: "contain", background: "#fff", borderRadius: 8}}/>
+        </div>
+      )}
+      {syncPed !== "idle" && <div style={{display: "flex", alignItems: "center", gap: 8, background: syncPed === "syncing" ? "#1c1200" : "#052e16", border: `1px solid ${syncPed === "syncing" ? "#ca8a04" : "#16a34a"}`, borderRadius: 8, padding: "8px 16px", marginBottom: 14, fontSize: 12, color: syncPed === "syncing" ? "#fbbf24" : "#4ade80", fontWeight: 600}}><span style={{width: 8, height: 8, borderRadius: "50%", background: syncPed === "syncing" ? "#fbbf24" : "#4ade80", display: "inline-block"}}/>{syncPed === "syncing" ? "☁️ Carregando pedidos..." : "☁️ Sincronizado ✓"}</div>}
 
       <CalendarioCompras grupos={grupos} sheetsUrl={sheetsUrl}/>
 
-      <div style={{display:"flex",gap:2,borderBottom:"1px solid #2a2a2a",marginBottom:14}}>
-        {[['abertos','⏳ Cotações em aberto',abertos.length,'#fbbf24'],['aguardando','📄 Pedidos faturados',aguardando.length,'#67e8f9']].map(([id,lb,ct,cor])=>(
-          <button key={id} onClick={()=>setSub(id)} style={{padding:"8px 18px",border:"none",borderRadius:"6px 6px 0 0",cursor:"pointer",fontWeight:600,fontSize:13,background:sub===id?"#0a0a0a":"transparent",color:sub===id?cor:"#64748b",borderBottom:sub===id?`2px solid ${cor}`:"2px solid transparent"}}>
-            {lb} <span style={{background:cor,color:"#000",borderRadius:10,padding:"1px 7px",fontSize:11,marginLeft:4,fontWeight:700}}>{ct}</span>
+      <div style={{display: "flex", gap: 2, borderBottom: "1px solid #2a2a2a", marginBottom: 14, flexWrap: "wrap"}}>
+        {subTabs.map(([id, lb, ct, cor]) => (
+          <button key={id} onClick={() => setSub(id)} style={{padding: "8px 18px", border: "none", borderRadius: "6px 6px 0 0", cursor: "pointer", fontWeight: 600, fontSize: 13, background: sub === id ? "#0a0a0a" : "transparent", color: sub === id ? cor : "#64748b", borderBottom: sub === id ? `2px solid ${cor}` : "2px solid transparent"}}>
+            {lb} <span style={{background: cor, color: "#000", borderRadius: 10, padding: "1px 7px", fontSize: 11, marginLeft: 4, fontWeight: 700}}>{ct}</span>
           </button>
         ))}
       </div>
-      {sub!=="solicitacoes"&&(
-        <div style={{display:"flex",gap:10,marginBottom:14,flexWrap:"wrap"}}>
-          <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="🔍 Buscar fornecedor, nº pedido, cotação ou NF..." style={{flex:1,minWidth:200,background:"#141414",border:"1px solid #2a2a2a",borderRadius:8,padding:"8px 14px",color:"#e2e8f0",fontSize:13}}/>
-          <button onClick={()=>setShowModal(true)} style={{background:"#cc0000",color:"#fff",border:"none",borderRadius:8,padding:"9px 20px",cursor:"pointer",fontWeight:700,fontSize:13,whiteSpace:"nowrap"}}>➕ Novo Pedido</button>
+
+      <div style={{display: "flex", gap: 10, marginBottom: 14, flexWrap: "wrap"}}>
+        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="🔍 Buscar fornecedor, nº pedido, cotação ou NF..." style={{flex: 1, minWidth: 200, background: "#141414", border: "1px solid #2a2a2a", borderRadius: 8, padding: "8px 14px", color: "#e2e8f0", fontSize: 13}}/>
+        <button onClick={() => setShowModal(true)} style={{background: "#cc0000", color: "#fff", border: "none", borderRadius: 8, padding: "9px 20px", cursor: "pointer", fontWeight: 700, fontSize: 13, whiteSpace: "nowrap"}}>➕ Nova cotação</button>
+      </div>
+
+      {highlightPedido && (
+        <div style={{display: "flex", alignItems: "center", gap: 10, background: "#1a1000", border: "1px solid #f59e0b", borderRadius: 8, padding: "8px 16px", marginBottom: 14, fontSize: 13}}>
+          <span style={{fontSize: 18}}>📦</span>
+          <span style={{color: "#fbbf24", fontWeight: 700}}>Mostrando pedido com NF <span style={{color: "#fff"}}>{highlightPedido}</span> — vindo da NF-e</span>
+          <button onClick={() => { setSearch(""); if(onHighlightPedidoDone) onHighlightPedidoDone(); }} style={{marginLeft: "auto", background: "transparent", border: "1px solid #f59e0b", borderRadius: 6, color: "#f59e0b", padding: "3px 10px", cursor: "pointer", fontSize: 12}}>✕ Limpar</button>
         </div>
       )}
 
-      {highlightPedido&&sub!=="solicitacoes"&&(
-        <div style={{display:"flex",alignItems:"center",gap:10,background:"#1a1000",border:"1px solid #f59e0b",borderRadius:8,padding:"8px 16px",marginBottom:14,fontSize:13}}>
-          <span style={{fontSize:18}}>📦</span>
-          <span style={{color:"#fbbf24",fontWeight:700}}>Mostrando pedido com NF <span style={{color:"#fff"}}>{highlightPedido}</span> — vindo da NF-e</span>
-          <button onClick={()=>{setSearch("");if(onHighlightPedidoDone)onHighlightPedidoDone();}} style={{marginLeft:"auto",background:"transparent",border:"1px solid #f59e0b",borderRadius:6,color:"#f59e0b",padding:"3px 10px",cursor:"pointer",fontSize:12}}>✕ Limpar</button>
-        </div>
-      )}
-
-      {showModal&&(
-        <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.85)",zIndex:999,display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
-          <div onPaste={colarCotacao} style={{background:"#141414",border:"1px solid #cc0000",borderRadius:12,padding:24,width:"100%",maxWidth:640,maxHeight:"90vh",overflowY:"auto"}}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:18}}>
-              <span style={{color:"#cc0000",fontWeight:700,fontSize:16}}>➕ Novo Pedido</span>
-              <button onClick={()=>{setShowModal(false);setModalForn("");setModalData(today());setModalLink("");setModalNum("");setModalTexto("");setModalPreview([]);setModalFile(null);}} style={{background:"transparent",border:"1px solid #333",borderRadius:6,color:"#94a3b8",padding:"4px 10px",cursor:"pointer",fontSize:13}}>✕</button>
-            </div>
-            <div style={{display:"grid",gridTemplateColumns:"1fr auto",gap:12,marginBottom:14}}>
-              <div>
-                <label style={{color:"#64748b",fontSize:11,display:"block",marginBottom:4}}>FORNECEDOR *</label>
-                <input autoFocus value={modalForn} onChange={e=>setModalForn(e.target.value)} placeholder="Ex: BSB, STEELFLEX..."
-                  style={{width:"100%",background:"#0a0a0a",border:"1px solid #334155",borderRadius:7,padding:"9px 12px",color:"#e2e8f0",fontSize:13,boxSizing:"border-box"}}/>
-              </div>
-              <div>
-                <label style={{color:"#64748b",fontSize:11,display:"block",marginBottom:4}}>DATA REGISTRADA</label>
-                <div style={{background:"#0a0a0a",border:"1px solid #334155",borderRadius:7,padding:"9px 12px",color:"#fbbf24",fontSize:13,width:110}}>{modalData}</div>
-              </div>
-            </div>
-            <div style={{marginBottom:14,border:"1px dashed #475569",borderRadius:8,padding:12,background:"#0b0b0b"}}>
-              <label style={{color:"#fbbf24",fontSize:11,display:"block",marginBottom:6}}>📎 ANEXAR COTAÇÃO</label>
-              <div style={{color:"#94a3b8",fontSize:12,marginBottom:8}}>Cole uma foto do WhatsApp aqui (Ctrl+V) ou escolha um PDF/imagem.</div>
-              <input id="cotacao-file-input" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" onChange={e=>escolherCotacao(e.target.files?.[0])} style={{display:"none"}}/>
-              <label htmlFor="cotacao-file-input" style={{display:"inline-block",background:"#1e293b",border:"1px solid #475569",borderRadius:6,padding:"7px 12px",color:"#e2e8f0",fontSize:12,cursor:"pointer"}}>Escolher arquivo</label>
-              {modalFile&&<span style={{marginLeft:10,color:"#4ade80",fontSize:12}}>✅ {modalFile.name}</span>}
-            </div>
-            <div style={{display:"flex",justifyContent:"flex-end"}}>
-              <button onClick={criarGrupo} disabled={uploadingCotacao} style={{background:uploadingCotacao?"#555":"#cc0000",color:"#fff",border:"none",borderRadius:8,padding:"10px 26px",cursor:uploadingCotacao?"wait":"pointer",fontWeight:700,fontSize:14}}>{uploadingCotacao?"⏳ Enviando cotação...":"✅ Criar Pedido"}</button>
-            </div>
+      {paraCobrar.length > 0 && (
+        <div style={{background: "#450a0a", border: "1px solid #dc2626", borderRadius: 10, padding: "12px 16px", marginBottom: 14}}>
+          <div style={{color: "#fca5a5", fontWeight: 800, fontSize: 14}}>🚨 {paraCobrar.length} pedido(s) aprovado(s) há mais de {LIMITE_COBRAR_DIAS} dias sem faturar — cobrar fornecedor</div>
+          <div style={{color: "#fecaca", fontSize: 12, marginTop: 6, display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center"}}>
+            {paraCobrar.map(g => <span key={g._gid} style={{background: "#2a0a0a", border: "1px solid #7f1d1d", borderRadius: 6, padding: "3px 9px"}}><b>{g.fornecedor}</b> · {semFaturar(g).dias}d {botaoZap(g, true)}</span>)}
+            {sub !== "aprovados" && <button onClick={() => setSub("aprovados")} style={{marginLeft: "auto", background: "#dc2626", color: "#fff", border: "none", borderRadius: 6, padding: "5px 12px", fontWeight: 700, fontSize: 12, cursor: "pointer"}}>Ver aprovados ↗</button>}
           </div>
         </div>
       )}
 
-      {sub!=="solicitacoes"&&(
-        filtrados.length===0?(
-          <div style={{textAlign:"center",padding:"50px 20px",color:"#475569"}}>
-            <div style={{fontSize:44}}>📦</div>
-            <p style={{marginTop:10,fontSize:14}}>{sub==="abertos"?"Nenhuma cotação pendente de faturamento.":sub==="aguardando"?"Nenhum pedido faturado ainda.":"Nenhum pedido recebido ainda."}</p>
-            {sub==="abertos"&&<button onClick={()=>setShowModal(true)} style={{marginTop:14,background:"#cc0000",color:"#fff",border:"none",borderRadius:8,padding:"9px 22px",cursor:"pointer",fontWeight:700,fontSize:13}}>➕ Criar primeiro pedido</button>}
-          </div>
-        ):(
-          <div>
-            {filtrados.map((g)=>{
-              const st=getStatus(g);
-              const alerta=alertaChegada(g);
-              const tc=tCot(g);
-              const mediaFornecedor=mediaPorFornecedor(g.fornecedor);
-              const exp=expandidos[g._gid];
-              return(
-                <div key={g._gid} ref={el=>{if(el)pedidoRefs.current[g._gid]=el;}} style={{background:"#141414",border:"1px solid #2a2a2a",borderRadius:10,marginBottom:10,overflow:"hidden"}}>
-                  <div style={{padding:"11px 14px",display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-                    <button onClick={()=>setExpandidos(p=>({...p,[g._gid]:!p[g._gid]}))}
-                      style={{background:"transparent",border:"none",color:"#555",cursor:"pointer",fontSize:14,padding:"0 4px",flexShrink:0}}>{exp?"▼":"▶"}</button>
-                    <div style={{display:"flex",flexDirection:"column",minWidth:110,flexShrink:0}}>
-                      <span style={{fontWeight:700,color:"#cc0000",fontSize:14}}>{g.fornecedor}</span>
-                      {mediaFornecedor!==null&&<span style={{color:"#fbbf24",fontSize:10,fontWeight:700}}>Média p/ faturar: {mediaFornecedor}d</span>}
-                      <span style={{color:"#475569",fontSize:11}}>{g.dataPedido||g.dataSolicitacao||""}</span>
-                    </div>
-                    <CotacaoBadge g={g}/>
-                    <span style={{color:"#2a2a2a",fontSize:18,flexShrink:0}}>→</span>
-                    <div style={{display:"flex",flexDirection:"column",gap:2,flexShrink:0}}>
-                      <span style={{fontSize:9,color:"#475569",textTransform:"uppercase"}}>Nº Pedido</span>
-                      <input value={g.numeroPedido||""} onChange={e=>updG(g._gid,"numeroPedido",e.target.value)}
-                        placeholder="pedido..." style={{...iSt,width:90,color:"#a5b4fc"}}/>
-                    </div>
-                    <div style={{display:"flex",flexDirection:"column",gap:2,flexShrink:0}}>
-                      <span style={{fontSize:9,color:"#475569",textTransform:"uppercase"}}>Aprovação</span>
-                      <ChegouInput value={g.dataAprovacao} onSave={v=>updG(g._gid,"dataAprovacao",v)}/>
-                    </div>
-                    <div style={{display:"flex",flexDirection:"column",gap:2,flexShrink:0}}>
-                      <span style={{fontSize:9,color:"#475569",textTransform:"uppercase"}}>Faturou</span>
-                      <ChegouInput value={g.faturouDia} onSave={v=>updG(g._gid,"faturouDia",v)}/>
-                    </div>
-                    <span style={{color:"#2a2a2a",fontSize:18,flexShrink:0}}>→</span>
-                    <div style={{display:"flex",flexDirection:"column",gap:2}}>
-                      <span style={{fontSize:9,color:"#475569",textTransform:"uppercase"}}>NF-e</span>
-                      <NfField g={g}/>
-                    </div>
-                    <div style={{display:"flex",flexDirection:"column",gap:2,flexShrink:0}}>
-                      <span style={{fontSize:9,color:"#475569",textTransform:"uppercase"}}>Chegou</span>
-                      <ChegouInput value={g.chegouDia} onSave={v=>updG(g._gid,"chegouDia",v)}/>
-                    </div>
-                    <div style={{display:"flex",gap:4,flexWrap:"wrap",marginLeft:"auto"}}>
-                      {tc!==null&&<div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:1}}><span style={{fontSize:9,color:"#475569"}}>⏱Aguard. faturamento</span><DiasBadge dias={tc}/></div>}
-                    </div>
-                    <span style={{background:st.bg,border:`1px solid ${st.border}`,borderRadius:6,padding:"4px 10px",color:st.color,fontWeight:700,fontSize:11,whiteSpace:"nowrap",flexShrink:0}}>{st.label}</span>
-                    {alerta&&<span style={{background:alerta.bg,border:`1px solid ${alerta.border}`,borderRadius:6,padding:"4px 10px",color:alerta.color,fontWeight:700,fontSize:11,whiteSpace:"nowrap",flexShrink:0}}>{alerta.label}</span>}
-                    <button onClick={()=>{if(confirm(`Remover pedido ${g.fornecedor}?`))setGrupos(prev=>prev.filter(x=>x._gid!==g._gid));}}
-                      style={{background:"transparent",border:"1px solid #3a1a1a",borderRadius:6,color:"#cc0000",padding:"4px 8px",cursor:"pointer",fontSize:11,flexShrink:0}}>🗑️</button>
+      {showModal && (
+        <div style={{position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", zIndex: 999, display: "flex", alignItems: "center", justifyContent: "center", padding: 16}}>
+          <div onPaste={colarCotacao} style={{background: "#141414", border: "1px solid #cc0000", borderRadius: 12, padding: 24, width: "100%", maxWidth: 680, maxHeight: "92vh", overflowY: "auto"}}>
+            <div style={{display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16}}>
+              <span style={{color: "#cc0000", fontWeight: 700, fontSize: 16}}>➕ Nova cotação</span>
+              <button onClick={resetModal} style={{background: "transparent", border: "1px solid #333", borderRadius: 6, color: "#94a3b8", padding: "4px 10px", cursor: "pointer", fontSize: 13}}>✕</button>
+            </div>
+            <div style={{marginBottom: 14}}>
+              <div style={{display: "flex", gap: 8, alignItems: "center", marginBottom: 8, flexWrap: "wrap"}}>
+                <label style={{color: "#64748b", fontSize: 11}}>TOQUE NO FORNECEDOR *</label>
+                <input value={busca} onChange={e => setBusca(e.target.value)}
+                  onKeyDown={e => { if(e.key === "Enter" && fornGrid.length === 1) setModalForn(fornGrid[0].empresa); }}
+                  placeholder="🔍 Pesquisar fornecedor..."
+                  style={{flex: 1, minWidth: 150, background: "#0a0a0a", border: "1px solid #334155", borderRadius: 7, padding: "7px 10px", color: "#e2e8f0", fontSize: 12}}/>
+                <button type="button" onClick={() => { setNovoForn(p => ({...p, empresa: p.empresa || busca})); setShowNovoForn(v => !v); }}
+                  style={{background: showNovoForn ? "#052e16" : "#0a1a0a", border: "1px solid #16a34a", borderRadius: 7, padding: "7px 12px", color: "#4ade80", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap"}}>➕ Novo fornecedor</button>
+              </div>
+              {showNovoForn && (
+                <div style={{background: "#0b140b", border: "1px solid #16a34a", borderRadius: 10, padding: 12, marginBottom: 10}}>
+                  <div style={{color: "#4ade80", fontWeight: 700, fontSize: 12, marginBottom: 8}}>Cadastrar novo fornecedor</div>
+                  <div style={{display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(140px,1fr))", gap: 8}}>
+                    <input autoFocus value={novoForn.empresa} onChange={e => setNovoForn(p => ({...p, empresa: e.target.value}))} placeholder="Nome da empresa *" style={{background: "#0a0a0a", border: "1px solid #334155", borderRadius: 7, padding: "8px 10px", color: "#e2e8f0", fontSize: 12, width: "100%", boxSizing: "border-box"}}/>
+                    <input value={novoForn.vendedor} onChange={e => setNovoForn(p => ({...p, vendedor: e.target.value}))} placeholder="Vendedor" style={{background: "#0a0a0a", border: "1px solid #334155", borderRadius: 7, padding: "8px 10px", color: "#e2e8f0", fontSize: 12, width: "100%", boxSizing: "border-box"}}/>
+                    <input value={novoForn.telefone} onChange={e => setNovoForn(p => ({...p, telefone: e.target.value}))} placeholder="Telefone" style={{background: "#0a0a0a", border: "1px solid #334155", borderRadius: 7, padding: "8px 10px", color: "#e2e8f0", fontSize: 12, width: "100%", boxSizing: "border-box"}}/>
+                    <input value={novoForn.fatMin} onChange={e => setNovoForn(p => ({...p, fatMin: e.target.value}))} placeholder="Fat. mínimo (R$)" style={{background: "#0a0a0a", border: "1px solid #334155", borderRadius: 7, padding: "8px 10px", color: "#e2e8f0", fontSize: 12, width: "100%", boxSizing: "border-box"}}/>
                   </div>
-
-                  {exp&&(
-                    <div style={{borderTop:"1px solid #1a1a1a",padding:"14px 16px",background:"#0d0d0d"}}>
-                      <div style={{display:"flex",gap:12,marginBottom:14,flexWrap:"wrap",alignItems:"flex-end"}}>
-                        <div style={{flex:1,minWidth:200}}>
-                          <label style={{fontSize:10,color:"#475569",display:"block",marginBottom:3}}>🔗 Link PDF Cotação (Google Drive)</label>
-                          <input value={g.linkCotacao||""} onChange={e=>updG(g._gid,"linkCotacao",e.target.value)}
-                            placeholder="https://drive.google.com/file/d/..."
-                            style={{width:"100%",background:"#0a0a0a",border:"1px solid #2a2a2a",borderRadius:6,padding:"6px 10px",color:"#4ade80",fontSize:12,boxSizing:"border-box"}}/>
-                        </div>
-                        <div>
-                          <label style={{fontSize:10,color:"#475569",display:"block",marginBottom:3}}>Nº Cotação</label>
-                          <input value={g.numCotacao||""} onChange={e=>updG(g._gid,"numCotacao",e.target.value)}
-                            style={{background:"#0a0a0a",border:"1px solid #2a2a2a",borderRadius:6,padding:"6px 10px",color:"#a5b4fc",fontSize:12,width:100}}/>
-                        </div>
-                        <div>
-                          <label style={{fontSize:10,color:"#475569",display:"block",marginBottom:3}}>Valor Total</label>
-                          <input value={g.valor||""} onChange={e=>updG(g._gid,"valor",e.target.value)} placeholder="R$ ..."
-                            style={{background:"#0a0a0a",border:"1px solid #2a2a2a",borderRadius:6,padding:"6px 10px",color:"#34d399",fontSize:12,width:120}}/>
-                        </div>
-                        {g.linkCotacao&&(
-                          <a href={g.linkCotacao} target="_blank" rel="noreferrer"
-                            style={{background:"#052e16",border:"1px solid #16a34a",borderRadius:7,padding:"7px 16px",color:"#4ade80",fontSize:13,fontWeight:700,textDecoration:"none",whiteSpace:"nowrap",alignSelf:"flex-end"}}>
-                            📄 Abrir Cotação PDF ↗
-                          </a>
-                        )}
-                      </div>
-                      {g.nf&&(()=>{
-                        const nfRelacionada=nfs&&nfs.find(n=>{
-                          const a=String(n.numero||"").trim(), b=String(g.nf||"").trim();
-                          return a===b || a.split("/")[0].trim()===b.split("/")[0].trim();
-                        });
-                        return(
-                          <div style={{marginBottom:14,padding:"10px 12px",borderRadius:8,border:`1px solid ${nfRelacionada?"#0891b2":"#7f1d1d"}`,background:nfRelacionada?"#0c2a3a":"#1c0808"}}>
-                            <div style={{fontSize:11,fontWeight:700,color:nfRelacionada?"#67e8f9":"#fca5a5",marginBottom:4}}>{nfRelacionada?"🔗 Cotação relacionada à NF-e":"⚠️ NF informada, mas ainda não encontrada na aba NF-e"}</div>
-                            <div style={{fontSize:12,color:"#e2e8f0"}}>NF: <b>{g.nf}</b>{nfRelacionada&&<> · Fornecedor: {nfRelacionada.emitente||"—"} · Emissão: {nfRelacionada.emissao||"—"} · Valor: {nfRelacionada.valor||"—"}</>}</div>
-                            {nfRelacionada&&<button onClick={()=>navegarParaNF(nfRelacionada.numero)} style={{marginTop:7,background:"#164e63",border:"1px solid #0891b2",borderRadius:5,padding:"4px 9px",color:"#a5f3fd",fontSize:11,cursor:"pointer"}}>Abrir NF-e relacionada ↗</button>}
-                          </div>
-                        );
-                      })()}
-                      {(()=>{
-                        const editandoItens=expandidos[g._gid+"_itens"];
-                        const toggleEditItens=()=>setExpandidos(p=>({...p,[g._gid+"_itens"]:!p[g._gid+"_itens"]}));
-                        const updItem=(i,field,val)=>setGrupos(prev=>prev.map(gr=>gr._gid===g._gid?{...gr,itens:gr.itens.map((it,idx)=>idx===i?{...it,[field]:val}:it)}:gr));
-                        const removeItem=(i)=>setGrupos(prev=>prev.map(gr=>gr._gid===g._gid?{...gr,itens:gr.itens.filter((_,idx)=>idx!==i)}:gr));
-                        const addItem=()=>setGrupos(prev=>prev.map(gr=>gr._gid===g._gid?{...gr,itens:[...(gr.itens||[]),{cod:"",descricao:"",qtdSugerida:"",saldoEstoque:"",vlrUnit:""}]}:gr));
-                        const itens=g.itens||[];
-                        const iStyle={background:"#0a0a0a",border:"1px solid #2a2a2a",borderRadius:4,padding:"3px 6px",fontSize:11,outline:"none",width:"100%",boxSizing:"border-box"};
-                        return(
-                          <div>
-                            <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:6}}>
-                              <span style={{color:"#475569",fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:1}}>
-                                📦 Itens do Pedido <span style={{color:"#555",fontWeight:400}}>({itens.length})</span>
-                              </span>
-                              <div style={{display:"flex",gap:6}}>
-                                {editandoItens&&<button onClick={addItem} style={{background:"#052e16",border:"1px solid #16a34a",borderRadius:6,padding:"4px 12px",color:"#4ade80",fontSize:11,fontWeight:700,cursor:"pointer"}}>+ Adicionar linha</button>}
-                                <button onClick={toggleEditItens} style={{background:editandoItens?"#cc0000":"#1a1a1a",border:`1px solid ${editandoItens?"#cc0000":"#334155"}`,borderRadius:6,padding:"4px 12px",color:editandoItens?"#fff":"#94a3b8",fontSize:11,fontWeight:700,cursor:"pointer"}}>
-                                  {editandoItens?"✓ Salvo":"✏️ Editar itens"}
-                                </button>
-                              </div>
-                            </div>
-
-                            {itens.length===0&&!editandoItens?(
-                              <div style={{textAlign:"center",padding:"16px 0",color:"#334155",fontSize:12}}>
-                                Nenhum item. <button onClick={toggleEditItens} style={{background:"transparent",border:"none",color:"#cc0000",cursor:"pointer",fontSize:12,textDecoration:"underline"}}>Adicionar itens</button>
-                              </div>
-                            ):(
-                              <div style={{overflowX:"auto"}}>
-                                <table style={{width:"100%",borderCollapse:"collapse",fontSize:11}}>
-                                  <thead>
-                                    <tr style={{background:"#141414",borderBottom:"1px solid #2a2a2a"}}>
-                                      {["Cód","Descrição","Qtd Sug.","Saldo Est.","Vlr Unit.",...(editandoItens?[""]:[])].map(h=>(
-                                        <th key={h} style={{padding:"6px 10px",textAlign:"left",color:"#555",fontWeight:600,whiteSpace:"nowrap"}}>{h}</th>
-                                      ))}
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {itens.map((it,i)=>(
-                                      <tr key={i} style={{borderBottom:"1px solid #1a1a1a",background:i%2===0?"transparent":"rgba(255,255,255,0.02)"}}>
-                                        {editandoItens?(
-                                          <>
-                                            <td style={{padding:"4px 6px",minWidth:60}}>
-                                              <input value={it.cod||""} onChange={e=>updItem(i,"cod",e.target.value)} style={{...iStyle,color:"#fbbf24",width:65}}/>
-                                            </td>
-                                            <td style={{padding:"4px 6px",minWidth:200}}>
-                                              <input value={it.descricao||""} onChange={e=>updItem(i,"descricao",e.target.value)} style={{...iStyle,color:"#e2e8f0",minWidth:180}}/>
-                                            </td>
-                                            <td style={{padding:"4px 6px",minWidth:60}}>
-                                              <input value={it.qtdSugerida||""} onChange={e=>updItem(i,"qtdSugerida",e.target.value)} style={{...iStyle,color:"#cc0000",width:65,textAlign:"center"}}/>
-                                            </td>
-                                            <td style={{padding:"4px 6px",minWidth:70}}>
-                                              <input value={it.saldoEstoque||""} onChange={e=>updItem(i,"saldoEstoque",e.target.value)} style={{...iStyle,color:"#34d399",width:70,textAlign:"center"}}/>
-                                            </td>
-                                            <td style={{padding:"4px 6px",minWidth:80}}>
-                                              <input value={it.vlrUnit||""} onChange={e=>updItem(i,"vlrUnit",e.target.value)} placeholder="R$" style={{...iStyle,color:"#34d399",width:80,textAlign:"right"}}/>
-                                            </td>
-                                            <td style={{padding:"4px 6px",textAlign:"center"}}>
-                                              <button onClick={()=>removeItem(i)} style={{background:"transparent",border:"1px solid #7f1d1d",borderRadius:4,color:"#f87171",padding:"2px 7px",cursor:"pointer",fontSize:11}}>✕</button>
-                                            </td>
-                                          </>
-                                        ):(
-                                          <>
-                                            <td style={{padding:"5px 10px",color:"#fbbf24",fontWeight:700,whiteSpace:"nowrap"}}>{it.cod||"—"}</td>
-                                            <td style={{padding:"5px 10px",color:"#e2e8f0",maxWidth:320,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}} title={it.descricao}>{it.descricao||"—"}</td>
-                                            <td style={{padding:"5px 10px",color:"#cc0000",textAlign:"center"}}>{it.qtdSugerida||"—"}</td>
-                                            <td style={{padding:"5px 10px",color:parseInt(it.saldoEstoque||"1")<=0?"#f87171":"#34d399",textAlign:"center",fontWeight:700}}>{it.saldoEstoque||"—"}</td>
-                                            <td style={{padding:"5px 10px",color:"#34d399",textAlign:"right"}}>{it.vlrUnit||"—"}</td>
-                                          </>
-                                        )}
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })()}
-                    </div>
-                  )}
+                  <div style={{display: "flex", gap: 8, marginTop: 10}}>
+                    <button type="button" onClick={salvarNovoForn} style={{background: "#059669", color: "#fff", border: "none", borderRadius: 7, padding: "8px 16px", fontWeight: 700, fontSize: 12, cursor: "pointer"}}>✅ Salvar e usar</button>
+                    <button type="button" onClick={() => setShowNovoForn(false)} style={{background: "transparent", color: "#94a3b8", border: "1px solid #334155", borderRadius: 7, padding: "8px 14px", fontSize: 12, cursor: "pointer"}}>Cancelar</button>
+                  </div>
                 </div>
-              );
-            })}
-          </div>
-        )
-      )}
-
-      {sub==="solicitacoes"&&(
-        <div>
-          <div style={{background:"#141414",border:"1px solid #2a2a2a",borderRadius:10,padding:"16px 18px",marginBottom:18}}>
-            <div style={{color:"#a78bfa",fontWeight:700,fontSize:13,marginBottom:12}}>➕ Nova Solicitação</div>
-            <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"flex-end"}}>
-              <div>
-                <label style={{color:"#64748b",fontSize:11,display:"block",marginBottom:4}}>Código</label>
-                <input value={novaSol.cod}
-                  onChange={e=>{const cod=e.target.value;const d=new Date();setNovaSol({cod,descricao:catalogo[cod.trim()]||"",data:`${String(d.getDate()).padStart(2,"0")}/${String(d.getMonth()+1).padStart(2,"0")}/${d.getFullYear()}`});}}
-                  placeholder="Ex: 3620"
-                  style={{background:"#0a0a0a",border:"1px solid #334155",borderRadius:7,padding:"8px 12px",color:"#e2e8f0",fontSize:13,width:100}}/>
-              </div>
-              <div style={{flex:1,minWidth:200}}>
-                <label style={{color:"#64748b",fontSize:11,display:"block",marginBottom:4}}>Descrição</label>
-                <input value={novaSol.descricao} onChange={e=>setNovaSol(s=>({...s,descricao:e.target.value}))} placeholder="Preenchido pelo código..."
-                  style={{width:"100%",background:"#0a0a0a",border:"1px solid #334155",borderRadius:7,padding:"8px 12px",color:"#e2e8f0",fontSize:13,boxSizing:"border-box"}}/>
-              </div>
-              <div>
-                <label style={{color:"#64748b",fontSize:11,display:"block",marginBottom:4}}>Data</label>
-                <input value={novaSol.data} onChange={e=>setNovaSol(s=>({...s,data:e.target.value}))}
-                  style={{background:"#0a0a0a",border:"1px solid #334155",borderRadius:7,padding:"8px 12px",color:"#fbbf24",fontSize:13,width:110}}/>
-              </div>
-              <button onClick={addSol} style={{background:"#7c3aed",color:"#fff",border:"none",borderRadius:7,padding:"9px 20px",cursor:"pointer",fontWeight:700,fontSize:13}}>Solicitar</button>
-            </div>
-          </div>
-          <div style={{overflowX:"auto"}}>
-            <table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
-              <thead>
-                <tr style={{background:"#141414",borderBottom:"2px solid #7c3aed"}}>
-                  {["Data","Cód","Descrição","Resposta","Data Resp",""].map(h=>(
-                    <th key={h} style={{padding:"8px 10px",textAlign:"left",color:"#94a3b8",fontWeight:600,fontSize:11,whiteSpace:"nowrap"}}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {solicitacoes.map((s,i)=>{
-                  const rc=s.resposta==="COMPRADO / PEDIDO FEITO"?"#34d399":s.resposta==="EM COTAÇÃO"?"#fbbf24":s.resposta==="FALTA NO FORNECEDOR"?"#f87171":s.resposta==="CHEGOU"?"#67e8f9":"#555";
-                  return(
-                    <tr key={i} style={{borderBottom:"1px solid #1a1a1a",background:i%2===0?"#0a0a0a":"#111"}}>
-                      <td style={{padding:"7px 10px",color:"#64748b",whiteSpace:"nowrap"}}>{s.data}</td>
-                      <td style={{padding:"7px 10px",color:"#94a3b8",fontWeight:700}}>{s.cod}</td>
-                      <td style={{padding:"7px 10px",maxWidth:280,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}} title={s.descricao}>{s.descricao}</td>
-                      <td style={{padding:"7px 10px"}}>
-                        <select value={s.resposta||""} onChange={e=>updSol(i,"resposta",e.target.value)}
-                          style={{background:"#141414",border:`1px solid ${rc}`,borderRadius:6,padding:"4px 8px",color:rc,fontWeight:700,fontSize:11,cursor:"pointer"}}>
-                          <option value="">— sem resposta —</option>
-                          <option value="EM COTAÇÃO">EM COTAÇÃO</option>
-                          <option value="COMPRADO / PEDIDO FEITO">COMPRADO / PEDIDO FEITO</option>
-                          <option value="FALTA NO FORNECEDOR">FALTA NO FORNECEDOR</option>
-                          <option value="CHEGOU">CHEGOU</option>
-                        </select>
-                      </td>
-                      <td style={{padding:"7px 10px"}}>
-                        <input value={s.dataResposta||""} onChange={e=>updSol(i,"dataResposta",e.target.value)} placeholder="dd/mm/aaaa"
-                          style={{background:"#0a0a0a",border:"1px solid #2a2a2a",borderRadius:5,padding:"4px 7px",color:"#4ade80",fontSize:11,width:90}}/>
-                      </td>
-                      <td style={{padding:"7px 10px"}}>
-                        <button onClick={()=>setSolicitacoes(prev=>prev.filter((_,idx)=>idx!==i))}
-                          style={{background:"transparent",border:"1px solid #3a1a1a",borderRadius:5,color:"#cc0000",padding:"3px 8px",cursor:"pointer",fontSize:11}}>✕</button>
-                      </td>
-                    </tr>
+              )}
+              <div style={{display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(130px,1fr))", gap: 8, maxHeight: 200, overflowY: "auto", padding: 2}}>
+                {fornGrid.map(c => {
+                  const sel = modalForn.trim().toUpperCase() === String(c.empresa).toUpperCase();
+                  return (
+                    <button key={c.key} type="button" onClick={() => setModalForn(c.empresa)}
+                      style={{textAlign: "left", background: sel ? "#2a0a0a" : "#0a0a0a", border: `2px solid ${sel ? "#cc0000" : "#2a2a2a"}`, borderRadius: 8, padding: "9px 11px", cursor: "pointer"}}>
+                      <div style={{fontWeight: 800, color: sel ? "#ff4444" : "#cc0000", fontSize: 13}}>{sel ? "✓ " : ""}{c.empresa}</div>
+                      <div style={{color: "#94a3b8", fontSize: 11, marginTop: 2}}>{c.vendedor || "—"}</div>
+                    </button>
                   );
                 })}
-              </tbody>
-            </table>
+                {fornGrid.length === 0 && (
+                  <div style={{gridColumn: "1/-1", color: "#64748b", fontSize: 12, padding: "10px 4px"}}>
+                    Nenhum fornecedor encontrado.{" "}
+                    {busca.trim() && <button type="button" onClick={() => { setNovoForn(p => ({...p, empresa: busca.trim()})); setShowNovoForn(true); }} style={{background: "transparent", border: "none", color: "#4ade80", fontWeight: 700, cursor: "pointer", textDecoration: "underline", fontSize: 12}}>Cadastrar “{busca.trim()}”</button>}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div style={{display: "flex", gap: 12, marginBottom: 14, flexWrap: "wrap"}}>
+              <div style={{flex: "2 1 200px"}}>
+                <label style={{color: "#64748b", fontSize: 11, display: "block", marginBottom: 4}}>FORNECEDOR *</label>
+                <input autoFocus value={modalForn} onChange={e => setModalForn(e.target.value)} placeholder="Ex: FACINTOS, BSB..." style={{width: "100%", background: "#0a0a0a", border: "1px solid #334155", borderRadius: 7, padding: "9px 12px", color: "#e2e8f0", fontSize: 13, boxSizing: "border-box"}}/>
+              </div>
+              <div style={{flex: "1 1 110px"}}>
+                <label style={{color: "#64748b", fontSize: 11, display: "block", marginBottom: 4}}>VALOR (opcional)</label>
+                <input value={modalValor} onChange={e => setModalValor(e.target.value)} placeholder="R$ 4.995,00" style={{width: "100%", background: "#0a0a0a", border: "1px solid #334155", borderRadius: 7, padding: "9px 12px", color: "#34d399", fontSize: 13, boxSizing: "border-box"}}/>
+              </div>
+              <div style={{flex: "1 1 90px"}}>
+                <label style={{color: "#64748b", fontSize: 11, display: "block", marginBottom: 4}}>Nº COTAÇÃO</label>
+                <input value={modalNum} onChange={e => setModalNum(e.target.value)} placeholder="opcional" style={{width: "100%", background: "#0a0a0a", border: "1px solid #334155", borderRadius: 7, padding: "9px 12px", color: "#a5b4fc", fontSize: 13, boxSizing: "border-box"}}/>
+              </div>
+            </div>
+            <div style={{marginBottom: 14, border: "1px dashed #475569", borderRadius: 8, padding: 12, background: "#0b0b0b"}}>
+              <label style={{color: "#fbbf24", fontSize: 11, display: "block", marginBottom: 6}}>📎 PRINT DA COTAÇÃO</label>
+              <div style={{color: "#94a3b8", fontSize: 12, marginBottom: 8}}>Tire o print, clique aqui dentro e cole com <b>Ctrl+V</b> — ou escolha um arquivo (imagem/PDF).</div>
+              <input id="cotacao-file-input" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" onChange={e => { escolherCotacao(e.target.files?.[0]); e.target.value = ""; }} style={{display: "none"}}/>
+              <label htmlFor="cotacao-file-input" style={{display: "inline-block", background: "#1e293b", border: "1px solid #475569", borderRadius: 6, padding: "7px 12px", color: "#e2e8f0", fontSize: 12, cursor: "pointer"}}>Escolher arquivo</label>
+              {modalFile && <span style={{marginLeft: 10, color: "#4ade80", fontSize: 12}}>✅ {modalFile.name}</span>}
+              {modalPrevUrl && <img src={modalPrevUrl} alt="Prévia" style={{display: "block", marginTop: 12, width: "100%", maxHeight: 360, objectFit: "contain", objectPosition: "top left", background: "#fff", borderRadius: 8}}/>}
+            </div>
+            <div style={{display: "flex", justifyContent: "flex-end"}}>
+              <button onClick={criarGrupo} disabled={uploadingCotacao} style={{background: uploadingCotacao ? "#555" : "#cc0000", color: "#fff", border: "none", borderRadius: 8, padding: "10px 26px", cursor: uploadingCotacao ? "wait" : "pointer", fontWeight: 700, fontSize: 14}}>{uploadingCotacao ? "⏳ Enviando cotação..." : "✅ Salvar (pendente de aprovação)"}</button>
+            </div>
           </div>
         </div>
       )}
 
-      <div style={{marginTop:30,borderTop:"1px solid #1a1a1a",paddingTop:20}}>
-        <h3 style={{color:"#cc0000",fontSize:14,fontWeight:700,marginBottom:12}}>📞 Fornecedores / Contatos</h3>
-        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(220px,1fr))",gap:10}}>
-          {PLANILHA_DATA.contatos.map(c=>(
-            <div key={c.cod} style={{background:"#141414",borderRadius:8,padding:"12px 14px",border:"1px solid #2a2a2a"}}>
-              <div style={{fontWeight:700,color:"#cc0000",fontSize:13}}>{c.empresa}</div>
-              <div style={{color:"#94a3b8",fontSize:12,marginTop:3}}>{c.vendedor}</div>
-              <div style={{color:"#fbbf24",fontSize:12,marginTop:2}}>{c.telefone}</div>
-              {c.fatMin&&<div style={{color:"#555",fontSize:11,marginTop:2}}>Mín: R$ {c.fatMin}</div>}
+      {filtrados.length === 0 ? (
+        <div style={{textAlign: "center", padding: "50px 20px", color: "#475569"}}>
+          <div style={{fontSize: 44}}>📦</div>
+          <p style={{marginTop: 10, fontSize: 14}}>{msgVazio}</p>
+          {sub === "pendentes" && <button onClick={() => setShowModal(true)} style={{marginTop: 14, background: "#cc0000", color: "#fff", border: "none", borderRadius: 8, padding: "9px 22px", cursor: "pointer", fontWeight: 700, fontSize: 13}}>➕ Anexar primeira cotação</button>}
+        </div>
+      ) : (
+        <div>{filtradosOrd.map(g => sub === "pendentes" ? cardPendente(g) : cardAprovado(g))}</div>
+      )}
+
+      <div style={{marginTop: 30, borderTop: "1px solid #1a1a1a", paddingTop: 20}}>
+        <h3 style={{color: "#cc0000", fontSize: 14, fontWeight: 700, marginBottom: 12}}>📞 Fornecedores / Contatos</h3>
+        <div style={{display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(220px,1fr))", gap: 10}}>
+          {todosForn.map(c => (
+            <div key={c.key} onClick={() => { if(c.cod === 0) return; setModalForn(c.empresa); setSub("pendentes"); setShowModal(true); }} title={c.cod === 0 ? "" : "Tocar para criar cotação deste fornecedor"} style={{background: "#141414", borderRadius: 8, padding: "12px 14px", border: "1px solid #2a2a2a", cursor: c.cod === 0 ? "default" : "pointer"}}>
+              <div style={{fontWeight: 700, color: "#cc0000", fontSize: 13}}>{c.empresa}</div>
+              <div style={{color: "#94a3b8", fontSize: 12, marginTop: 3}}>{c.vendedor}</div>
+              <div style={{color: "#fbbf24", fontSize: 12, marginTop: 2}}>{c.telefone}</div>
+              {c.fatMin && <div style={{color: "#555", fontSize: 11, marginTop: 2}}>Mín: R$ {c.fatMin}</div>}
+              {c.extra && <button onClick={e => { e.stopPropagation(); removerForn(c); }} style={{marginTop: 6, background: "transparent", border: "1px solid #3a1a1a", borderRadius: 5, color: "#cc0000", padding: "2px 8px", cursor: "pointer", fontSize: 10}}>✕ remover</button>}
             </div>
           ))}
+          <div onClick={() => { setSub("pendentes"); setShowNovoForn(true); setShowModal(true); }} style={{border: "1px dashed #16a34a", borderRadius: 8, padding: "12px 14px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", color: "#4ade80", fontWeight: 700, fontSize: 13, minHeight: 70}}>➕ Novo fornecedor</div>
         </div>
       </div>
     </div>
