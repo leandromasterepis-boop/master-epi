@@ -8,6 +8,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Barlow:wght@400;600;700;900&family=Barlow+Condensed:wght@700;900&display=swap');
 *{box-sizing:border-box;margin:0;padding:0;}
@@ -31,6 +32,8 @@ select option{background:#1a1a1a;color:#e2e8f0;}
 <div id="root"><div style="padding:24px;color:#e2e8f0;font:600 14px Segoe UI,Arial,sans-serif">Carregando Controle Diário… Se esta mensagem não mudar, verifique a conexão com a internet e recarregue a página.</div></div>
 <script type="text/babel">
 const {useState,useEffect,useRef}=React;
+// Versão com IA: lê a cotação no Apps Script e sugere a NF faturada.
+// Imagens das cotações, prévia e visual permanecem como estavam.
 
 // ===== AUTO-SAVE INDICATOR =====
 function AutoSaveIndicator({ status }) {
@@ -129,6 +132,325 @@ async function cloudUpload(file){
   if(!result.ok)throw new Error(result.error||"Falha no upload");
   return result;
 }
+
+// Leitura da cotação dentro do próprio HTML (sem mexer no Apps Script).
+// Com chave Gemini salva nas configurações, lê imagem/PDF com IA.
+// Sem chave, usa OCR local (Tesseract) nas imagens.
+// A imagem original, o link e a prévia continuam exatamente como estavam.
+const STORAGE_GEMINI_KEY="gemini_api_key_v1";
+const PROMPT_COTACAO=[
+  "Você lê cotações/orçamentos/propostas comerciais de fornecedores de EPI no Brasil.",
+  "Extraia SOMENTE o que estiver visível no documento. Não invente valores.",
+  "Distinga: fornecedor que emitiu a proposta, representante/vendedor e marca/fabricante dos produtos, quando aparecerem.",
+  "Responda apenas com JSON válido, neste formato exato:",
+  "{",
+  '  "fornecedor": "nome de quem emitiu a proposta ou null",',
+  '  "cnpjFornecedor": "somente dígitos ou null",',
+  '  "representante": "nome da representação/vendedor externo ou null",',
+  '  "vendedor": "nome do vendedor ou null",',
+  '  "marca": "marca/fabricante dos produtos ou null",',
+  '  "cliente": "nome do cliente ou null",',
+  '  "cnpjCliente": "somente dígitos ou null",',
+  '  "numCotacao": "número da cotação/proposta/orçamento como texto ou null",',
+  '  "numeroPedido": "número do pedido como texto ou null",',
+  '  "dataCotacao": "dd/mm/aaaa ou null",',
+  '  "valorTotal": numero ou null,',
+  '  "prazoDias": [28, 35, 42],',
+  '  "parcelas": [{"dias": 28, "valor": numero}],',
+  '  "frete": "CIF, FOB ou texto do documento, ou null",',
+  '  "itens": [{"codigo": "texto ou null", "descricao": "texto", "qtd": numero, "unidade": "texto ou null", "precoUnit": numero, "total": numero}],',
+  '  "observacoes": "texto curto ou null"',
+  "}",
+  "Regras: números como números JSON com ponto decimal (ex.: 3338.00), sem R$ e sem separador de milhar.",
+  "prazoDias são os prazos de pagamento em dias, em ordem crescente.",
+  "Se um campo não aparecer, use null (ou [] nas listas)."
+].join("\n");
+
+async function obterBlobCotacao(file,fileId){
+  if(file)return file;
+  if(!fileId)throw new Error("Cotação sem imagem anexada");
+  const urls=[
+    "https://drive.google.com/thumbnail?id="+encodeURIComponent(fileId)+"&sz=w1600",
+    "https://lh3.googleusercontent.com/d/"+encodeURIComponent(fileId)+"=w1600"
+  ];
+  for(const u of urls){
+    try{
+      const r=await fetch(u);
+      if(r.ok){const b=await r.blob();if(b.size>0)return b;}
+    }catch{}
+  }
+  throw new Error("Não consegui baixar a imagem guardada para ler. Troque/reanexe a imagem da cotação que ela é lida na hora.");
+}
+function blobParaBase64(blob){
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(String(reader.result).split(",")[1]||"");
+    reader.onerror=()=>reject(new Error("Não foi possível ler o arquivo da cotação"));
+    reader.readAsDataURL(blob);
+  });
+}
+async function lerCotacaoComGemini(blob,chave){
+  const mime=blob.type||"image/jpeg";
+  if(!["image/png","image/jpeg","image/webp","application/pdf"].includes(mime))
+    throw new Error("Formato não suportado: "+mime);
+  const data=await blobParaBase64(blob);
+  const ctrl=new AbortController();
+  const tid=setTimeout(()=>ctrl.abort(),90000);
+  let r;
+  try{
+    r=await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",{
+      method:"POST",
+      headers:{"Content-Type":"application/json","x-goog-api-key":chave},
+      body:JSON.stringify({
+        contents:[{parts:[{text:PROMPT_COTACAO},{inline_data:{mime_type:mime,data}}]}],
+        generationConfig:{temperature:0,responseMimeType:"application/json"}
+      }),
+      signal:ctrl.signal
+    });
+  }finally{clearTimeout(tid);}
+  const json=await r.json().catch(()=>null);
+  if(!r.ok)throw new Error("Gemini respondeu "+r.status+": "+((json&&json.error&&json.error.message)||"erro"));
+  const partes=(((json.candidates||[])[0]||{}).content||{}).parts||[];
+  let saida=partes.map(p=>p.text||"").join("").trim();
+  const ini=saida.indexOf("{"),fim=saida.lastIndexOf("}");
+  if(ini>=0&&fim>ini)saida=saida.substring(ini,fim+1);
+  const dados=JSON.parse(saida);
+  dados.fonteLeitura="Gemini";
+  return validarLeitura(dados);
+}
+function ocrNumero(s){
+  if(s===null||s===undefined)return null;
+  let t=String(s).replace(/[R$\s]/gi,"").trim();
+  if(!t)return null;
+  if(t.includes(","))t=t.replace(/\./g,"").replace(",",".");
+  else if(/^\d{1,3}(\.\d{3})+$/.test(t))t=t.replace(/\./g,"");
+  const n=parseFloat(t);
+  return isFinite(n)?n:null;
+}
+function normalizarLinhaOCR(l){
+  return String(l||"")
+    .replace(/(\d)[Oo](?=[\d.,Oo])/g,"$10")
+    .replace(/(\d)[Oo](?=[\d.,Oo])/g,"$10")
+    .replace(/(\d)[lI](?=\d)/g,"$11")
+    .replace(/\s+/g," ").trim();
+}
+// Confere a leitura: soma dos itens x total, qtd x preço de cada item.
+function validarLeitura(dados){
+  const avisos=[];let score=0;
+  const itens=Array.isArray(dados.itens)?dados.itens:[];
+  if(itens.length)score+=30;else avisos.push("nenhum item lido");
+  const soma=itens.reduce((a,it)=>a+(Number(it.total)||0),0);
+  if(dados.valorTotal!=null&&itens.length){
+    if(Math.abs(soma-dados.valorTotal)<=Math.max(0.05,dados.valorTotal*0.01))score+=30;
+    else avisos.push("soma dos itens ("+soma.toFixed(2)+") difere do total ("+Number(dados.valorTotal).toFixed(2)+")");
+  }else if(dados.valorTotal!=null)score+=15;
+  else avisos.push("valor total não lido");
+  if(itens.length){
+    const ok=itens.filter(it=>it.qtd&&it.precoUnit&&it.total&&
+      Math.abs(it.qtd*it.precoUnit-it.total)<=Math.max(0.05,it.total*0.02)).length;
+    score+=Math.round(20*ok/itens.length);
+    if(ok<itens.length)avisos.push("qtd x preço não fecha em "+(itens.length-ok)+" item(ns)");
+  }
+  if(dados.numCotacao)score+=5;
+  if((dados.prazoDias||[]).length)score+=10;else avisos.push("prazo não lido");
+  if(dados.fornecedor||dados.vendedor||dados.representante)score+=5;
+  dados.qualidadeLeitura={score:Math.min(100,score),avisos};
+  return dados;
+}
+// Extrai os dados do texto OCR da cotação (funciona sem chave, só imagem).
+function parseCotacaoOCR(texto){
+  const brutas=String(texto||"").split(/\n/).map(normalizarLinhaOCR).filter(Boolean);
+  // junta descrição quebrada em duas linhas com a linha dos números
+  const linhas=[];
+  for(let i=0;i<brutas.length;i++){
+    const l=brutas[i],prox=brutas[i+1]||"";
+    const numsL=(l.match(/\d+[.,]\d+|\d+/g)||[]).length;
+    const numsP=(prox.match(/\d+[.,]\d+|\d+/g)||[]).length;
+    if(numsL<2&&numsP>=3&&/[A-Za-zÀ-ÿ]{6,}/.test(l)&&!/total|proposta|cota|vendedor|cliente|^para\b/i.test(l)){
+      linhas.push(l+" "+prox);i++;
+    }else linhas.push(l);
+  }
+  const tudo=linhas.join("\n");
+  const dados={fornecedor:null,cnpjFornecedor:null,representante:null,vendedor:null,marca:null,
+    cliente:null,cnpjCliente:null,numCotacao:null,numeroPedido:null,dataCotacao:null,
+    valorTotal:null,prazoDias:[],parcelas:[],frete:null,itens:[],observacoes:null,fonteLeitura:"OCR"};
+  let m=tudo.match(/(?:proposta|cota[cç][aã]o|or[cç]amento)(?:\s+comercial)?\s*(?:n[º°o.]?|numero|número)?\s*[:#]?\s*(\d{2,})/i);
+  if(m)dados.numCotacao=m[1];
+  m=tudo.match(/vendedor\(?a?\)?\s*[:\-]?\s*([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ ]{2,40})/i);
+  if(m){dados.vendedor=m[1].trim();dados.representante=dados.vendedor;}
+  // fornecedor: primeiras linhas, empresa/representação
+  for(const l of linhas.slice(0,8)){
+    if(/proposta|cota[cç][aã]o|or[cç]amento|cliente|^para\b|vendedor/i.test(l))continue;
+    if(/\b(LTDA|EIRELI|REPRESENTA|COMERCIO|COMÉRCIO|INDUSTRIA|INDÚSTRIA|DISTRIBUIDORA)\b/i.test(l)&&l.length>=5){
+      dados.fornecedor=l.replace(/\s+/g," ").trim();break;
+    }
+  }
+  m=tudo.match(/(?:^|\n)\s*(?:para|cliente)\s*[:\-]?\s*([A-ZÀ-Ÿ][^\n]{4,60})/i);
+  if(m)dados.cliente=m[1].trim();
+  m=tudo.match(/\b(\d{2}\/\d{2}\/\d{4})\b/);
+  if(m)dados.dataCotacao=m[1];
+  const cnpjs=tudo.match(/\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2}/g)||[];
+  if(cnpjs[0])dados.cnpjFornecedor=cnpjs[0].replace(/\D/g,"");
+  if(cnpjs[1])dados.cnpjCliente=cnpjs[1].replace(/\D/g,"");
+  if(/\bCIF\b/i.test(tudo))dados.frete="CIF";
+  else if(/\bFOB\b/i.test(tudo))dados.frete="FOB";
+
+  // prazos e parcelas: "28 dias" ou linhas da tabela (28  1.112,66)
+  const prazos=new Set();
+  for(const mm of tudo.matchAll(/\b(\d{1,3})\s*dias?\b/gi))prazos.add(parseInt(mm[1],10));
+  for(const l of linhas){
+    const mm=l.match(/^(\d{1,3})\s+(?:R\$\s*)?([\d.]+,\d{2})\b/);
+    if(mm){
+      const dias=parseInt(mm[1],10);
+      prazos.add(dias);
+      if(!dados.parcelas.some(x=>x.dias===dias))
+        dados.parcelas.push({dias,valor:ocrNumero(mm[2])});
+    }
+  }
+  dados.prazoDias=[...prazos].filter(x=>x>0&&x<=365).sort((a,b)=>a-b);
+  dados.parcelas.sort((a,b)=>a.dias-b.dias);
+
+  // itens: linhas com descrição e números (qtd, preço, total)
+  for(const l of linhas){
+    if(/total|subtotal|quantidade|soma/i.test(l)&&!/avental|luva|bota|capacete|oculos|óculos|mascara|máscara|protetor|cinto|uniforme|camisa|calca|calça/i.test(l))continue;
+    const nums=[...l.matchAll(/\d{1,3}(?:\.\d{3})*,\d{2,4}|\d+[.,]\d+|\d+/g)].map(x=>x[0]);
+    const letras=l.replace(/[^A-Za-zÀ-ÿ]/g,"").length;
+    if(nums.length<3||letras<6)continue;
+    const valores=nums.map(ocrNumero).filter(x=>x!==null);
+    if(valores.length<3)continue;
+    const total=valores[valores.length-1];
+    const preco=valores[valores.length-2];
+    if(!preco||!total||total<preco)continue;
+    let qtd=null;
+    for(const v of valores.slice(0,-2)){
+      if(v>0&&Math.abs(v*preco-total)<=Math.max(0.05,total*0.02)){qtd=v;break;}
+    }
+    if(qtd===null){
+      const calc=total/preco;
+      if(Math.abs(calc-Math.round(calc))<0.02&&calc>=1&&calc<=100000)qtd=Math.round(calc);
+      else continue;
+    }
+    const codMatch=l.match(/\b[A-Z]{1,3}\d[A-Z0-9.\/-]{4,}\b/i);
+    const codigo=codMatch?codMatch[0]:null;
+    // descrição: tira código/unidade e os números finais, mas mantém
+    // especificação do produto (ex.: PVC 0,40, TAM 38, CA 12345)
+    const tokens=l.replace(/^\d+\s+/,"").split(/\s+/);
+    const idxNumericos=tokens.map((t,i)=>/^\d{1,3}(?:\.\d{3})*,\d{2,4}$|^\d+[.,]\d+$|^\d+$/.test(t)?i:-1).filter(i=>i>=0);
+    const ultimos=new Set(idxNumericos.slice(-3));
+    const desc=tokens.filter((t,i)=>{
+      if(codigo&&t===codigo)return false;
+      if(/^(Un|UN|un|Pc|PC|Pç|Cx|Par|PAR)$/.test(t))return false;
+      if(idxNumericos.includes(i)){
+        if(ultimos.has(i))return false;
+        const v=ocrNumero(t);
+        return v!==null&&v<10; // mantém só especificação pequena (0,40 etc.)
+      }
+      return true;
+    }).join(" ").replace(/\s+/g," ").trim();
+    if(desc.length<5)continue;
+    if(dados.itens.some(it=>it.descricao.toUpperCase()===desc.toUpperCase()&&it.total===total))continue;
+    dados.itens.push({codigo,descricao:desc,qtd,unidade:null,precoUnit:preco,total});
+  }
+
+  // valor total: linha de total, senão soma dos itens
+  for(const l of linhas){
+    if(/total\s+(da\s+proposta|geral|do\s+pedido|da\s+cota|dos\s+itens)|valor\s+total/i.test(l)){
+      const nums=[...l.matchAll(/\d{1,3}(?:\.\d{3})*,\d{2}|\d+[.,]\d{2}/g)].map(x=>ocrNumero(x[0]));
+      if(nums.length)dados.valorTotal=nums[nums.length-1];
+    }
+  }
+  if(dados.valorTotal===null&&dados.itens.length)
+    dados.valorTotal=Math.round(dados.itens.reduce((s,it)=>s+(it.total||0),0)*100)/100;
+  return validarLeitura(dados);
+}
+// Prepara uma CÓPIA da imagem para o OCR ler melhor (original não muda):
+// amplia, tons de cinza e contraste; modo "binario" deixa preto no branco.
+async function prepararImagemOCR(blob,modo){
+  const bmp=await createImageBitmap(blob);
+  const alvo=Math.min(3200,Math.max(bmp.width,2200));
+  const escala=alvo/bmp.width;
+  const canvas=document.createElement("canvas");
+  canvas.width=Math.round(bmp.width*escala);
+  canvas.height=Math.round(bmp.height*escala);
+  const ctx=canvas.getContext("2d");
+  ctx.fillStyle="#fff";ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality="high";
+  ctx.drawImage(bmp,0,0,canvas.width,canvas.height);
+  const img=ctx.getImageData(0,0,canvas.width,canvas.height);
+  const d=img.data;let min=255,max=0;
+  const cinzas=new Uint8ClampedArray(canvas.width*canvas.height);
+  for(let i=0,j=0;i<d.length;i+=4,j++){
+    const g=Math.round(0.299*d[i]+0.587*d[i+1]+0.114*d[i+2]);
+    cinzas[j]=g;if(g<min)min=g;if(g>max)max=g;
+  }
+  const faixa=Math.max(1,max-min);
+  for(let i=0,j=0;i<d.length;i+=4,j++){
+    let g=Math.round((cinzas[j]-min)*255/faixa);
+    if(modo==="binario")g=g>170?255:0;
+    d[i]=d[i+1]=d[i+2]=g;d[i+3]=255;
+  }
+  ctx.putImageData(img,0,0);
+  return new Promise((resolve,reject)=>
+    canvas.toBlob(b=>b?resolve(b):reject(new Error("Falha ao preparar imagem")),"image/png"));
+}
+async function lerCotacaoComOCR(blob){
+  if((blob.type||"")==="application/pdf")
+    throw new Error("PDF precisa da chave Gemini nas configurações (OCR local é só para imagem)");
+  if(typeof Tesseract==="undefined")
+    throw new Error("OCR não carregou (sem internet?). Confira a conexão e tente de novo.");
+  let worker=null;
+  const reconhecer=async(img)=>{
+    if(worker){const {data}=await worker.recognize(img);return data&&data.text;}
+    const {data}=await Tesseract.recognize(img,"por+eng");
+    return data&&data.text;
+  };
+  try{
+    if(Tesseract.createWorker){
+      worker=await Tesseract.createWorker("por+eng");
+      await worker.setParameters({tessedit_pageseg_mode:"6",preserve_interword_spaces:"1"});
+    }
+    // 1ª passada: imagem como veio. Se a qualidade ficar baixa, tenta
+    // cópias tratadas e fica com a leitura que fechar melhor as contas.
+    let melhor=parseCotacaoOCR(await reconhecer(blob));
+    let tentativas=1;
+    for(const modo of ["cinza","binario"]){
+      if(melhor.qualidadeLeitura.score>=90)break;
+      try{
+        const copia=await prepararImagemOCR(blob,modo);
+        const dados=parseCotacaoOCR(await reconhecer(copia));
+        tentativas++;
+        if(dados.qualidadeLeitura.score>melhor.qualidadeLeitura.score)melhor=dados;
+      }catch{}
+    }
+    melhor.tentativasOCR=tentativas;
+    if(!melhor.itens.length&&melhor.valorTotal===null)
+      throw new Error("Não consegui ler itens/valores dessa imagem. Tente um print mais nítido ou cadastre a chave Gemini nas configurações.");
+    return melhor;
+  }finally{
+    if(worker)try{await worker.terminate();}catch{}
+  }
+}
+async function cloudAnalisarCotacao({file,fileId}){
+  const blob=await obterBlobCotacao(file,fileId);
+  const chave=(localStorage.getItem(STORAGE_GEMINI_KEY)||"").trim();
+  let erroGemini=null;
+  if(chave){
+    try{
+      const dados=await lerCotacaoComGemini(blob,chave);
+      dados.lidoEm=new Date().toISOString();
+      return dados;
+    }catch(e){erroGemini=e;}
+  }
+  try{
+    const dados=await lerCotacaoComOCR(blob);
+    dados.lidoEm=new Date().toISOString();
+    return dados;
+  }catch(e){
+    if(erroGemini)throw new Error(String(erroGemini.message||erroGemini)+" · OCR: "+String(e.message||e));
+    throw e;
+  }
+}
+
 async function cloudLoad(key){
   const url=localStorage.getItem(STORAGE_SHEETS_URL)||DEFAULT_SHEETS_URL;
   if(!url)return null;
@@ -198,6 +520,7 @@ function parseXML(xmlText){
     const emitEnder=emitNode?.getElementsByTagNameNS(ns,"enderEmit")[0];
     const emitCidade=g("xMun",emitEnder)+(g("UF",emitEnder)?" / "+g("UF",emitEnder):"");
     const destNome=g("xNome",destNode)||"";
+    const destCNPJ=destNode?.getElementsByTagNameNS(ns,"CNPJ")[0]?.textContent||"";
     const destEnder=destNode?.getElementsByTagNameNS(ns,"enderDest")[0];
     const destCidade=g("xMun",destEnder)+(g("UF",destEnder)?" / "+g("UF",destEnder):"");
     const vNF=g("vNF"); const valor=vNF?fmtVal(vNF):"";
@@ -230,7 +553,7 @@ function parseXML(xmlText){
     const tot=doc.getElementsByTagNameNS(ns,"ICMSTot")[0];
     const totais={vProd:fmtVal(g("vProd",tot)),vFrete:fmtVal(g("vFrete",tot)),vDesc:fmtVal(g("vDesc",tot)),vIPI:fmtVal(g("vIPI",tot)),vPIS:fmtVal(g("vPIS",tot)),vCOFINS:fmtVal(g("vCOFINS",tot)),vNF:fmtVal(g("vNF",tot))};
     const infCpl=g("infCpl")||"";
-    return{numero,emissao,emitente,emitCNPJ,emitCidade,destNome,destCidade,valor,chNFe,natureza,transportadora,transCNPJ,modFrete,qVol,pesoB,pesoL,nVol,dups,itens,totais,infCpl,xmlOk:true};
+    return{numero,emissao,emitente,emitCNPJ,emitCidade,destNome,destCNPJ,destCidade,valor,chNFe,natureza,transportadora,transCNPJ,modFrete,qVol,pesoB,pesoL,nVol,dups,itens,totais,infCpl,xmlOk:true};
   }catch(e){return null;}
 }
 
@@ -1151,6 +1474,7 @@ function App(){
   const[showSettings,setShowSettings]=useState(false);
   const[sheetsUrl,setSheetsUrl]=useState(()=>localStorage.getItem(STORAGE_SHEETS_URL)||DEFAULT_SHEETS_URL);
   const[urlDraft,setUrlDraft]=useState(()=>localStorage.getItem(STORAGE_SHEETS_URL)||DEFAULT_SHEETS_URL);
+  const[geminiKeyDraft,setGeminiKeyDraft]=useState(()=>localStorage.getItem(STORAGE_GEMINI_KEY)||"");
   const[syncStatus,setSyncStatus]=useState("idle");
   const[syncMsg,setSyncMsg]=useState("");
   const[highlightNF,setHighlightNF]=useState(null);
@@ -1227,6 +1551,8 @@ function App(){
   const saveUrl=()=>{
     const url=urlDraft.trim();
     localStorage.setItem(STORAGE_SHEETS_URL,url);
+    if(geminiKeyDraft.trim())localStorage.setItem(STORAGE_GEMINI_KEY,geminiKeyDraft.trim());
+    else localStorage.removeItem(STORAGE_GEMINI_KEY);
     setSheetsUrl(url);
     setShowSettings(false);
   };
@@ -1339,64 +1665,38 @@ function App(){
       {showSettings&&(
         <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.85)",zIndex:2000,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
           <div style={{background:"#141414",border:"1px solid #cc0000",borderRadius:12,padding:32,maxWidth:540,width:"100%",boxShadow:"0 8px 40px rgba(204,0,0,0.3)"}}>
-            <h2 style={{color:"#cc0000",fontWeight:900,fontSize:18,marginBottom:6}}>⚙️ Integração Google Sheets</h2>
+            <h2 style={{color:"#cc0000",fontWeight:900,fontSize:18,marginBottom:6}}>⚙️ Integração Google Sheets + IA</h2>
             <p style={{color:"#94a3b8",fontSize:13,marginBottom:20}}>Cole aqui a URL do seu Google Apps Script para sincronizar os dados em qualquer dispositivo.</p>
             <div style={{background:"#0a0a0a",border:"1px solid #2a2a2a",borderRadius:8,padding:16,marginBottom:20,fontSize:12}}>
               <div style={{color:"#f59e0b",fontWeight:700,marginBottom:8}}>📋 Como configurar (1 vez só):</div>
               <ol style={{color:"#94a3b8",lineHeight:2,paddingLeft:18}}>
                 <li>Abra sua planilha no Google Sheets</li>
                 <li>Clique em <strong style={{color:"#fff"}}>Extensões → Apps Script</strong></li>
-                <li>Apague o conteúdo e cole o script abaixo</li>
+                <li>Seu Apps Script atual continua como está: não apague nem acrescente nada nele para a IA</li>
                 <li>Clique em <strong style={{color:"#fff"}}>Implantar → Nova implantação</strong></li>
                 <li>Tipo: <strong style={{color:"#fff"}}>App da Web</strong> → Quem pode acessar: <strong style={{color:"#fff"}}>Qualquer pessoa</strong></li>
                 <li>Copie a URL gerada e cole abaixo</li>
+                <li>A IA lê a cotação dentro do próprio sistema, sem mexer no Apps Script. Chave Gemini opcional no campo abaixo, salva só neste navegador</li>
+                <li>Sem chave, a leitura usa OCR local nas imagens; com chave, lê imagem e PDF com mais precisão</li>
               </ol>
             </div>
             <div style={{background:"#0a0a0a",border:"1px solid #2a2a2a",borderRadius:8,padding:14,marginBottom:20,fontFamily:"monospace",fontSize:11,color:"#67e8f9",maxHeight:160,overflowY:"auto",whiteSpace:"pre-wrap",userSelect:"all"}}>
-{`function doGet(e){
-  const key=e.parameter.key;
-  if(!key||key==="test")return out("ok");
-  const ss=SpreadsheetApp.getActiveSpreadsheet();
-  let sh=ss.getSheetByName("MasterEPI");
-  if(!sh)sh=ss.insertSheet("MasterEPI");
-  const rows=sh.getDataRange().getValues();
-  for(let r of rows){if(r[0]===key)return out(r[1]);}
-  return out("null");
-}
-function doPost(e){
-  try{
-    let b=e.parameter||{};
-    if(e.postData&&e.postData.type&&e.postData.type.indexOf("application/json")>=0){
-      b=JSON.parse(e.postData.contents||"{}");
-    }
-    if(!b.key)return out("error:no key");
-    const val=typeof b.value==="string"?b.value:JSON.stringify(b.value);
-    const ss=SpreadsheetApp.getActiveSpreadsheet();
-    let sh=ss.getSheetByName("MasterEPI");
-    if(!sh)sh=ss.insertSheet("MasterEPI");
-    const data=sh.getDataRange().getValues();
-    for(let i=0;i<data.length;i++){
-      if(data[i][0]===b.key){
-        sh.getRange(i+1,2).setValue(val);
-        SpreadsheetApp.flush();
-        return out("ok");
-      }
-    }
-    sh.appendRow([b.key,val]);
-    SpreadsheetApp.flush();
-    return out("ok");
-  }catch(err){return out("error:"+err.toString());}
-}
-function out(v){
-  return ContentService.createTextOutput(v)
-    .setMimeType(ContentService.MimeType.TEXT);
-}`}
+{`A leitura com IA já está dentro deste HTML.
+O Apps Script continua exatamente como está: salvar, carregar e upload das imagens.
+Não precisa acrescentar nada nele para a IA funcionar.`}
             </div>
             <div style={{marginBottom:14}}>
               <label style={{color:"#94a3b8",fontSize:12,display:"block",marginBottom:6}}>URL do Apps Script:</label>
               <input value={urlDraft} onChange={e=>setUrlDraft(e.target.value)}
                 placeholder="https://script.google.com/macros/s/..."
                 style={{width:"100%",background:"#0a0a0a",border:"1px solid #334155",borderRadius:8,padding:"10px 14px",color:"#e2e8f0",fontSize:13,boxSizing:"border-box"}}/>
+            </div>
+            <div style={{marginBottom:14}}>
+              <label style={{color:"#94a3b8",fontSize:12,display:"block",marginBottom:6}}>Chave Gemini para ler cotações (opcional — sem ela, usa OCR local nas imagens):</label>
+              <input type="password" value={geminiKeyDraft} onChange={e=>setGeminiKeyDraft(e.target.value)}
+                placeholder="Cole sua chave do Google AI Studio"
+                style={{width:"100%",background:"#0a0a0a",border:"1px solid #334155",borderRadius:8,padding:"10px 14px",color:"#e2e8f0",fontSize:13,boxSizing:"border-box"}}/>
+              <div style={{color:"#64748b",fontSize:11,marginTop:5}}>Fica salva só neste navegador. Com a chave, a leitura de imagem e PDF fica mais precisa. O Apps Script não muda.</div>
             </div>
             {syncMsg&&<p style={{fontSize:12,color:syncStatus==="ok"?"#4ade80":syncStatus==="error"?"#f87171":"#fbbf24",marginBottom:12}}>{syncMsg}</p>}
             <div style={{display:"flex",gap:10,flexWrap:"wrap"}}>
@@ -1788,16 +2088,236 @@ function CotacaoImagem({g, maxHeight = 480, onZoom}){
   );
 }
 
+
+// ===== IA: ASSOCIAÇÃO COTAÇÃO x NF (início) =====
+// A IA lê a cotação (no Apps Script); aqui comparamos os dados lidos
+// com o XML da NF. Item + quantidade + preço + total + prazo pesam
+// mais que o nome, porque representante vende e a marca fatura.
+function iaNum(v){
+  if(v===null||v===undefined||v==="")return null;
+  if(typeof v==="number")return isFinite(v)?v:null;
+  let s=String(v).replace(/R\$/gi,"").replace(/\s/g,"").trim();
+  if(!s)return null;
+  if(s.includes(","))s=s.replace(/\./g,"").replace(",",".");
+  const n=parseFloat(s);
+  return isFinite(n)?n:null;
+}
+function iaNorm(s){
+  return String(s||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"")
+    .toUpperCase().replace(/(\d),(\d)/g,"$1$2").replace(/[^A-Z0-9]+/g," ").trim();
+}
+function iaTokens(s){
+  const stop=new Set(["DE","DA","DO","DAS","DOS","E","EM","COM","SEM","TAM","UN","PC","PCT","CX"]);
+  return iaNorm(s).split(/\s+/).filter(t=>t&&!stop.has(t));
+}
+function iaSimilaridade(a,b){
+  const A=new Set(iaTokens(a)),B=new Set(iaTokens(b));
+  if(!A.size||!B.size)return 0;
+  let inter=0;A.forEach(t=>{if(B.has(t))inter++;});
+  const jac=inter/(A.size+B.size-inter);
+  const cont=inter/Math.min(A.size,B.size);
+  return Math.max(jac,cont*0.92);
+}
+function iaEdicao(a,b){
+  const m=a.length,n=b.length;if(Math.abs(m-n)>2)return 99;
+  let prev=Array.from({length:n+1},(_,j)=>j);
+  for(let i=1;i<=m;i++){const cur=[i];
+    for(let j=1;j<=n;j++)cur[j]=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1));
+    prev=cur;}
+  return prev[n];
+}
+function iaTokenParecido(a,b){
+  if(a===b)return true;
+  if(a.length>=5&&b.length>=5&&(a.includes(b)||b.includes(a)))return true;
+  return a.length>=6&&b.length>=6&&iaEdicao(a,b)<=2;
+}
+function iaData(v){
+  if(!v)return 0;
+  const s=String(v).trim();
+  let m=s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if(m)return new Date(+m[3],+m[2]-1,+m[1]).getTime();
+  m=s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if(m)return new Date(+m[1],+m[2]-1,+m[3]).getTime();
+  return parseDate(s)||0;
+}
+function iaItensCotacao(g){
+  const itens=(g.cotacaoIA&&g.cotacaoIA.itens)||g.itens||[];
+  return (Array.isArray(itens)?itens:[]).map(it=>({
+    codigo:it.codigo||"",descricao:it.descricao||"",
+    qtd:iaNum(it.qtd),precoUnit:iaNum(it.precoUnit),total:iaNum(it.total)
+  })).filter(it=>it.descricao);
+}
+function iaItensNF(nf){
+  const itens=(nf.xmlData&&nf.xmlData.itens)||[];
+  return itens.map(it=>({
+    codigo:it.codigo||"",descricao:it.descricao||"",
+    qtd:iaNum(it.qtd),precoUnit:iaNum(it.vUnit),total:iaNum(it.vProd),
+    pedido:it.pedido||""
+  })).filter(it=>it.descricao);
+}
+function iaPrazosCotacao(g){
+  const d=g.cotacaoIA||{};
+  let p=Array.isArray(d.prazoDias)?d.prazoDias.map(iaNum).filter(x=>x!==null):[];
+  if(!p.length&&Array.isArray(d.parcelas))p=d.parcelas.map(x=>iaNum(x&&x.dias)).filter(x=>x!==null);
+  return p.sort((a,b)=>a-b);
+}
+function iaPrazosNF(nf){
+  const dups=(nf.xmlData&&nf.xmlData.dups)||[];
+  const emi=iaData(nf.emissao||(nf.xmlData&&nf.xmlData.emissao));
+  if(!emi)return [];
+  return dups.map(d=>{
+    const v=iaData(d.dVenc);
+    return v?Math.round((v-emi)/86400000):null;
+  }).filter(x=>x!==null&&x>=0).sort((a,b)=>a-b);
+}
+function iaPerto(a,b,tolAbs,tolRel){
+  if(a===null||b===null)return false;
+  return Math.abs(a-b)<=Math.max(tolAbs,Math.abs(b)*tolRel);
+}
+function pontuarSugestaoNF(g,nf,grupos){
+  const reasons=[],alerts=[];
+  let score=0;
+  const ia=g.cotacaoIA||{};
+  const itensCot=iaItensCotacao(g),itensNF=iaItensNF(nf);
+  const valorCot=iaNum(ia.valorTotal)??iaNum(g.valor);
+  const valorNF=iaNum(nf.valor)??iaNum(nf.xmlData&&nf.xmlData.valor);
+  let parcial=false,cobertura=null;
+
+  // --- Itens: descrição + quantidade + preço unitário (até 50) ---
+  if(itensCot.length&&itensNF.length){
+    const usados=new Set();let soma=0,pares=0,qtdExata=0,precoExato=0,descBoa=0;
+    for(const ic of itensCot){
+      let melhor=-1,melhorSim=-1;
+      itensNF.forEach((inf,i)=>{
+        if(usados.has(i))return;
+        const sim=iaSimilaridade(ic.descricao,inf.descricao);
+        if(sim>melhorSim){melhorSim=sim;melhor=i;}
+      });
+      if(melhor<0)continue;
+      usados.add(melhor);
+      const inf=itensNF[melhor];
+      let s=melhorSim*0.5;
+      if(melhorSim>=0.7)descBoa++;
+      if(ic.qtd!==null&&inf.qtd!==null){
+        if(iaPerto(inf.qtd,ic.qtd,0.001,0.001)){s+=0.25;qtdExata++;}
+        else if(inf.qtd<ic.qtd){s+=0.25*(inf.qtd/ic.qtd);parcial=true;}
+        else s+=0.08;
+      }
+      if(ic.precoUnit!==null&&inf.precoUnit!==null){
+        if(iaPerto(inf.precoUnit,ic.precoUnit,0.01,0.005)){s+=0.25;precoExato++;}
+        else if(iaPerto(inf.precoUnit,ic.precoUnit,0.05,0.05))s+=0.15;
+      }
+      soma+=s;pares++;
+    }
+    // qualidade dos pares encontrados; cobertura menor (parcial) reduz, sem zerar
+    const qualidade=pares?soma/pares:0;
+    const coberturaItens=pares/itensCot.length;
+    score+=qualidade*50*(0.55+0.45*coberturaItens);
+    if(descBoa===itensCot.length&&qtdExata===itensCot.length&&precoExato===itensCot.length)
+      reasons.push("Itens, quantidades e preços unitários idênticos");
+    else if(descBoa>0)
+      reasons.push(descBoa+" de "+itensCot.length+" item(ns) com descrição correspondente");
+    if(parcial)alerts.push("Quantidade faturada menor que a cotada (possível faturamento parcial)");
+  }else if(itensCot.length&&!itensNF.length){
+    alerts.push("NF sem XML importado: importe o XML para conferir os itens");
+  }
+
+  // --- Valor total (até 22) ---
+  if(valorCot!==null&&valorNF!==null&&valorCot>0){
+    cobertura=valorNF/valorCot;
+    if(iaPerto(valorNF,valorCot,0.02,0.001)){score+=22;reasons.push("Valor total igual: "+fmtVal(String(valorNF)));}
+    else if(iaPerto(valorNF,valorCot,0.05,0.01)){score+=18;reasons.push("Valor total praticamente igual");}
+    else if(valorNF<valorCot&&itensCot.length&&itensNF.length){
+      parcial=true;score+=12*Math.min(1,cobertura);
+      alerts.push("NF cobre "+Math.round(cobertura*100)+"% do valor da cotação");
+    }
+    else if(iaPerto(valorNF,valorCot,0.05,0.05)){score+=10;alerts.push("Valor com diferença de até 5% (frete/imposto/desconto?)");}
+    else alerts.push("Valor diferente do cotado");
+  }
+
+  // --- Prazo de pagamento (até 12) ---
+  const pc=iaPrazosCotacao(g),pn=iaPrazosNF(nf);
+  if(pc.length&&pn.length){
+    if(pc.length===pn.length&&pc.every((x,i)=>x===pn[i])){
+      score+=12;reasons.push("Prazo de pagamento igual: "+pc.join(" / ")+" dias");
+    }else if(pc.some(x=>pn.includes(x))){
+      score+=5;reasons.push("Prazo de pagamento parcialmente igual");
+    }
+  }
+
+  // --- Fornecedor / representante / marca / relação aprendida (até 12) ---
+  let ptsForn=0;
+  const emitente=nf.emitente||(nf.xmlData&&nf.xmlData.emitente)||"";
+  const nomesCot=[g.fornecedor,ia.fornecedor,ia.marca].filter(Boolean);
+  if(nomesCot.some(n=>iaSimilaridade(n,emitente)>=0.5)){
+    ptsForn=Math.max(ptsForn,10);reasons.push("Emitente da NF corresponde ao fornecedor/marca da cotação");
+  }
+  const cnpjCot=String(ia.cnpjFornecedor||"").replace(/\D/g,"");
+  const cnpjEmit=String((nf.xmlData&&nf.xmlData.emitCNPJ)||"").replace(/\D/g,"");
+  if(cnpjCot&&cnpjEmit&&cnpjCot===cnpjEmit){
+    ptsForn=Math.max(ptsForn,12);reasons.push("CNPJ do emitente igual ao da cotação");
+  }
+  const infCpl=iaNorm(nf.xmlData&&nf.xmlData.infCpl);
+  const nomesRep=[ia.representante,ia.vendedor,g.fornecedor].filter(Boolean);
+  const tokensNF=infCpl.split(" ").filter(Boolean);
+  const repNaNF=nomesRep.some(n=>iaTokens(n).some(t=>t.length>=4&&tokensNF.some(u=>iaTokenParecido(t,u))));
+  if(repNaNF){
+    ptsForn=Math.max(ptsForn,10);
+    reasons.push("Representante/vendedor citado nas informações do XML");
+    if(nomesCot.length&&!nomesCot.some(n=>iaSimilaridade(n,emitente)>=0.5))
+      alerts.push("Proposta do representante; NF emitida pela marca ("+emitente+")");
+  }
+  // relação aprendida: vínculo confirmado antes, mesmo fornecedor e emitente
+  const aliasAprendido=(grupos||[]).some(outro=>
+    outro!==g&&outro.emitenteNFConfirmado&&
+    iaNorm(outro.fornecedor)===iaNorm(g.fornecedor)&&
+    iaSimilaridade(outro.emitenteNFConfirmado,emitente)>=0.5);
+  if(aliasAprendido){ptsForn=Math.max(ptsForn,12);reasons.push("Relação representante → marca já confirmada antes");}
+  score+=Math.min(12,ptsForn);
+
+  // --- Número da cotação/pedido citado na NF (até 15) ---
+  const textoNF=infCpl+" "+iaNorm(nf.pedido)+" "+itensNF.map(i=>iaNorm(i.pedido)).join(" ");
+  const numeros=[g.numCotacao,ia.numCotacao,g.numeroPedido,ia.numeroPedido]
+    .map(x=>String(x||"").trim()).filter(x=>x.length>=3);
+  if(numeros.some(n=>textoNF.split(" ").includes(iaNorm(n)))){
+    score+=15;reasons.push("Número da cotação/pedido citado na NF");
+  }
+
+  // --- Data: NF depois da cotação/aprovação (até 6) ---
+  const dataCot=iaData(ia.dataCotacao)||iaData(g.dataAprovacao)||iaData(g.dataPedido);
+  const dataNF=iaData(nf.emissao||(nf.xmlData&&nf.xmlData.emissao));
+  if(dataCot&&dataNF){
+    const dias=Math.round((dataNF-dataCot)/86400000);
+    if(dias>=0&&dias<=180){score+=6;reasons.push("NF emitida "+dias+" dia(s) depois da cotação");}
+    else if(dias<0){score-=15;alerts.push("NF emitida antes da cotação");}
+  }
+
+  score=Math.max(0,Math.min(99,Math.round(score)));
+  const saldo=(parcial&&valorCot!==null&&valorNF!==null)?Math.max(0,valorCot-valorNF):null;
+  return {nf,score,reasons,alerts,parcial,cobertura,saldo};
+}
+function sugerirNFsParaGrupo(g,nfs,grupos){
+  const vinculadas=new Set((grupos||[])
+    .filter(o=>o!==g&&o.nf).map(o=>String(o.nf).split("/")[0].trim()));
+  const recusadas=new Set((g.nfSugestoesRecusadas||[]).map(x=>String(x).split("/")[0].trim()));
+  return (nfs||[])
+    .filter(nf=>nf.numero&&!vinculadas.has(String(nf.numero).split("/")[0].trim()))
+    .filter(nf=>!recusadas.has(String(nf.numero).split("/")[0].trim()))
+    .map(nf=>pontuarSugestaoNF(g,nf,grupos||[]))
+    .sort((a,b)=>b.score-a.score);
+}
+// ===== IA: ASSOCIAÇÃO COTAÇÃO x NF (fim) =====
+
 // ---------- Vínculo da NF (com sugestões da aba NF-e) ----------
-function NfLinker({g, nfs, onSave, navegarParaNF}){
+function NfLinker({g, nfs, grupos, onSave, navegarParaNF}){
   const [draft, setDraft] = useState(g.nf || "");
   const [ed, setEd] = useState(false);
   useEffect(() => { setDraft(g.nf || ""); }, [g.nf]);
 
-  const forn = String(g.fornecedor || "").toUpperCase().split(/\s+/)[0] || "";
   const pend = (nfs || []).filter(n => !n.chegou);
-  const doForn = pend.filter(n => forn && String(n.emitente || "").toUpperCase().includes(forn));
-  const lista = doForn.length ? doForn : pend;
+  const scorePorNumero = {};
+  sugerirNFsParaGrupo(g, nfs || [], grupos || []).forEach(s => { scorePorNumero[s.nf.numero] = s.score; });
+  const lista = [...pend].sort((a, b) => (scorePorNumero[b.numero] || 0) - (scorePorNumero[a.numero] || 0));
   const nfVinc = g.nf ? (nfs || []).find(n => String(n.numero || "").trim() === g.nf.trim() || String(n.numero || "").split("/")[0].trim() === g.nf.split("/")[0].trim()) : null;
   const listId = "nfs-" + String(g._gid).replace(/\./g, "_");
 
@@ -1822,7 +2342,7 @@ function NfLinker({g, nfs, onSave, navegarParaNF}){
         onKeyDown={e => { if(e.key === "Enter") salvar(draft); if(e.key === "Escape"){ setDraft(g.nf || ""); setEd(false); } }}
         style={{background:"#0a0a0a",border:"1px solid #0891b2",borderRadius:5,padding:"5px 8px",color:"#67e8f9",fontSize:12,width:130}}/>
       <datalist id={listId}>
-        {lista.map(n => <option key={n.id || n.numero} value={n.numero}>{`${n.emitente || ""} · ${n.valor || ""}`}</option>)}
+        {lista.map(n => <option key={n.id || n.numero} value={n.numero}>{`${n.emitente || ""} · ${n.valor || ""}${scorePorNumero[n.numero] ? " · " + scorePorNumero[n.numero] + "%" : ""}`}</option>)}
       </datalist>
       <button onClick={() => salvar(draft)} style={{background:"#164e63",border:"1px solid #0891b2",borderRadius:5,padding:"5px 9px",color:"#a5f3fd",fontSize:11,fontWeight:700,cursor:"pointer"}}>🔗 Vincular</button>
     </div>
@@ -1846,6 +2366,8 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
   const [modalFile, setModalFile] = useState(null);
   const [modalPrevUrl, setModalPrevUrl] = useState("");
   const [uploadingCotacao, setUploadingCotacao] = useState(false);
+  const [analisandoIA, setAnalisandoIA] = useState({});
+  const [compararIA, setCompararIA] = useState(null);
   const [extras, setExtras] = useState([]);
   const extrasLoaded = useRef(false);
   const [busca, setBusca] = useState("");
@@ -1979,6 +2501,151 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
     if(confirm(`Remover o fornecedor ${c.empresa} da lista?`)) setExtras(prev => prev.filter(e => String(e.empresa).toUpperCase() !== String(c.empresa).toUpperCase()));
   };
 
+
+  // ----- IA: ler cotação e sugerir NF (imagem original não muda) -----
+  const aplicarDadosIA = (gid, dados) => {
+    setGrupos(prev => prev.map(x => x._gid === gid ? {
+      ...x,
+      cotacaoIA: dados,
+      numCotacao: x.numCotacao || (dados.numCotacao ? String(dados.numCotacao) : ""),
+      numeroPedido: x.numeroPedido || (dados.numeroPedido ? String(dados.numeroPedido) : ""),
+      valor: x.valor || (dados.valorTotal != null ? fmtVal(String(dados.valorTotal)) : "")
+    } : x));
+  };
+  const lerCotacaoIA = async (g, file) => {
+    setAnalisandoIA(prev => ({...prev, [g._gid]: true}));
+    try{
+      const dados = await cloudAnalisarCotacao({file: file || null, fileId: cotacaoId(g)});
+      aplicarDadosIA(g._gid, dados);
+      const nItens = (dados.itens || []).length;
+      const q = dados.qualidadeLeitura;
+      showToast("🤖 Cotação lida (" + (dados.fonteLeitura || "IA") + "): " + nItens + " item(ns)" + (dados.valorTotal != null ? " · " + fmtVal(String(dados.valorTotal)) : "") + (q && q.score < 80 ? " · ⚠ qualidade " + q.score + "% — confira a leitura" : ""));
+    }catch(err){
+      showToast("⚠️ IA não leu a cotação: " + String(err.message || err).substring(0, 140));
+    }finally{
+      setAnalisandoIA(prev => ({...prev, [g._gid]: false}));
+    }
+  };
+  const confirmarSugestaoNF = (g, sug) => {
+    const infCpl = (sug.nf.xmlData && sug.nf.xmlData.infCpl) || "";
+    const mPed = infCpl.match(/PEDIDO\s*[:#]?\s*(\d{3,})/i);
+    setGrupos(prev => prev.map(x => x._gid === g._gid ? {
+      ...x,
+      nf: sug.nf.numero,
+      faturouDia: x.faturouDia || sug.nf.emissao || "",
+      numeroPedido: x.numeroPedido || (mPed ? mPed[1] : ""),
+      nfParcial: !!sug.parcial,
+      nfSaldo: sug.saldo,
+      emitenteNFConfirmado: sug.nf.emitente || (sug.nf.xmlData && sug.nf.xmlData.emitente) || ""
+    } : x));
+    showToast("✅ NF " + sug.nf.numero + " vinculada à cotação de " + g.fornecedor);
+  };
+  const recusarSugestaoNF = (g, sug) => {
+    setGrupos(prev => prev.map(x => x._gid === g._gid ? {
+      ...x,
+      nfSugestoesRecusadas: [...(x.nfSugestoesRecusadas || []), sug.nf.numero]
+    } : x));
+    showToast("Sugestão recusada — procurando outra NF");
+  };
+  const renderIA = (g) => {
+    const lendo = !!analisandoIA[g._gid];
+    const ia = g.cotacaoIA;
+    if(!cotacaoLink(g) && !ia) return null;
+    return (
+      <div style={{display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center"}}>
+        <button onClick={() => lerCotacaoIA(g)} disabled={lendo}
+          style={{background: lendo ? "#334155" : "#1e1b4b", border: "1px solid #4f46e5", borderRadius: 8, padding: "8px 14px", color: "#a5b4fc", cursor: lendo ? "wait" : "pointer", fontWeight: 700, fontSize: 12}}>
+          {lendo ? "🤖 Lendo cotação..." : (ia ? "🤖 Reler cotação com IA" : "🤖 Ler cotação com IA")}
+        </button>
+        {ia && <span style={{color: "#94a3b8", fontSize: 11}}>
+          Lida: {(ia.itens || []).length} item(ns)
+          {ia.valorTotal != null ? " · " + fmtVal(String(ia.valorTotal)) : ""}
+          {ia.numCotacao ? " · nº " + ia.numCotacao : ""}
+          {(ia.prazoDias || []).length ? " · " + ia.prazoDias.join("/") + " dias" : ""}
+          {ia.qualidadeLeitura ? " · qualidade " + ia.qualidadeLeitura.score + "%" : ""}
+        </span>}
+        {ia && ia.qualidadeLeitura && ia.qualidadeLeitura.avisos && ia.qualidadeLeitura.avisos.length > 0 &&
+          <span style={{color: "#fbbf24", fontSize: 11, width: "100%"}}>⚠ Conferir: {ia.qualidadeLeitura.avisos.join(" · ")}</span>}
+      </div>
+    );
+  };
+  const renderSugestaoNF = (g) => {
+    if(g.nf || g.chegouDia || !isAprovado(g)) return null;
+    const sug = sugerirNFsParaGrupo(g, nfs, grupos)[0];
+    if(!sug || sug.score < 45) return null;
+    const aberto = compararIA === g._gid;
+    const itensCot = iaItensCotacao(g), itensNF = iaItensNF(sug.nf);
+    return (
+      <div style={{border: "1.5px solid #16a34a", background: "#052e16", borderRadius: 10, padding: 12}}>
+        <div style={{display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", alignItems: "flex-start"}}>
+          <div>
+            <div style={{color: "#4ade80", fontWeight: 800, fontSize: 11, textTransform: "uppercase", letterSpacing: 0.5}}>🤖 Sugestão automática de NF</div>
+            <div style={{color: "#e2e8f0", fontWeight: 800, fontSize: 14, marginTop: 2}}>
+              NF {sug.nf.numero} · {sug.nf.emitente || ""}
+            </div>
+            <div style={{color: "#94a3b8", fontSize: 11}}>
+              Emitida {sug.nf.emissao || "—"}{sug.nf.valor ? " · " + sug.nf.valor : ""}
+              {sug.parcial ? " · faturamento parcial" : ""}
+            </div>
+          </div>
+          <div style={{color: "#4ade80", fontWeight: 900, fontSize: 24}}>{sug.score}%</div>
+        </div>
+        {sug.reasons.length > 0 && (
+          <ul style={{margin: "8px 0 0 16px", padding: 0, color: "#cbd5e1", fontSize: 12, lineHeight: 1.6}}>
+            {sug.reasons.map((r, i) => <li key={i}>{r}</li>)}
+          </ul>
+        )}
+        {sug.alerts.map((a, i) => (
+          <div key={i} style={{marginTop: 6, color: "#fbbf24", fontSize: 11}}>⚠️ {a}</div>
+        ))}
+        {sug.parcial && sug.saldo != null && (
+          <div style={{marginTop: 6, color: "#fbbf24", fontSize: 12, fontWeight: 700}}>
+            Saldo ainda sem faturar: {fmtVal(String(sug.saldo))}
+          </div>
+        )}
+        {aberto && itensCot.length > 0 && (
+          <div style={{marginTop: 10, overflowX: "auto"}}>
+            <table style={{width: "100%", borderCollapse: "collapse", fontSize: 11, color: "#cbd5e1"}}>
+              <thead><tr>
+                <th style={{textAlign: "left", padding: 5, borderBottom: "1px solid #14532d"}}>Item</th>
+                <th style={{textAlign: "left", padding: 5, borderBottom: "1px solid #14532d"}}>Cotação</th>
+                <th style={{textAlign: "left", padding: 5, borderBottom: "1px solid #14532d"}}>NF</th>
+              </tr></thead>
+              <tbody>
+                {itensCot.map((ic, i) => {
+                  const inf = itensNF[i];
+                  return (
+                    <tr key={i}>
+                      <td style={{padding: 5, borderBottom: "1px solid #14532d"}}>{ic.descricao}</td>
+                      <td style={{padding: 5, borderBottom: "1px solid #14532d"}}>{ic.qtd != null ? ic.qtd + " × " : ""}{ic.precoUnit != null ? fmtVal(String(ic.precoUnit)) : "—"}</td>
+                      <td style={{padding: 5, borderBottom: "1px solid #14532d"}}>{inf ? ((inf.qtd != null ? inf.qtd + " × " : "") + (inf.precoUnit != null ? fmtVal(String(inf.precoUnit)) : "—")) : "—"}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div style={{display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10}}>
+          <button onClick={() => confirmarSugestaoNF(g, sug)}
+            style={{background: "#16a34a", color: "#fff", border: "none", borderRadius: 8, padding: "9px 16px", cursor: "pointer", fontWeight: 800, fontSize: 12}}>
+            ✅ Confirmar vínculo
+          </button>
+          {itensCot.length > 0 && (
+            <button onClick={() => setCompararIA(aberto ? null : g._gid)}
+              style={{background: "#1e293b", color: "#e2e8f0", border: "1px solid #475569", borderRadius: 8, padding: "9px 14px", cursor: "pointer", fontWeight: 700, fontSize: 12}}>
+              {aberto ? "Ocultar comparação" : "Ver comparação"}
+            </button>
+          )}
+          <button onClick={() => recusarSugestaoNF(g, sug)}
+            style={{background: "transparent", color: "#94a3b8", border: "1px solid #334155", borderRadius: 8, padding: "9px 14px", cursor: "pointer", fontWeight: 600, fontSize: 12}}>
+            Não é essa
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   // ----- criar pedido (com print da cotação) -----
   const resetModal = () => {
     if(modalPrevUrl) URL.revokeObjectURL(modalPrevUrl);
@@ -2004,6 +2671,7 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
     setUploadingCotacao(true);
     try{
       const gid = Date.now() + Math.random();
+    const arquivoIA = modalFile;
       let link = "", arquivo = null;
       if(modalFile){
         if(!sheetsUrl){ showToast("⚠️ Conecte a nuvem antes de anexar a cotação"); return; }
@@ -2020,12 +2688,13 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
         linkCotacao: link,
         cotacaoArquivo: arquivo,
         numeroPedido: "", dataAprovacao: "", faturouDia: "", nf: "", chegouDia: "",
-        valor: modalValor.trim(), obs: "", itens: []
+        valor: modalValor.trim(), obs: "", itens: [], cotacaoIA: null, nfSugestoesRecusadas: []
       };
       setGrupos(prev => [novo, ...prev]);
       resetModal();
       setSub("pendentes");
       showToast(`✅ Cotação de ${novo.fornecedor} anexada — pendente de aprovação`);
+      if(arquivoIA) lerCotacaoIA(novo, arquivoIA);
     }catch(err){
       showToast("❌ Não foi possível anexar a cotação");
     }finally{ setUploadingCotacao(false); }
@@ -2039,8 +2708,9 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
       const f = await comprimirImagem(file);
       const up = await cloudUpload(f);
       if(f.type.startsWith("image/")) PREVIEW_CACHE[gid] = URL.createObjectURL(f);
-      setGrupos(prev => prev.map(x => x._gid === gid ? {...x, linkCotacao: up.url, cotacaoArquivo: {id: up.id, name: up.name, mimeType: up.mimeType, url: up.url}} : x));
+      setGrupos(prev => prev.map(x => x._gid === gid ? {...x, linkCotacao: up.url, cotacaoArquivo: {id: up.id, name: up.name, mimeType: up.mimeType, url: up.url}, cotacaoIA: null} : x));
       showToast("✅ Cotação atualizada");
+      lerCotacaoIA({_gid: gid, cotacaoArquivo: {id: up.id}}, f);
     }catch(e){ showToast("❌ Falha ao enviar a imagem"); }
   };
   const colarImagemPedido = (e, gid) => {
@@ -2052,7 +2722,9 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
   };
 
   const updG = (gid, field, value) => {
-    setGrupos(prev => prev.map(g => g._gid === gid ? {...g, [field]: value} : g));
+    setGrupos(prev => prev.map(g => g._gid === gid
+      ? (field === "nf" ? {...g, nf: value, nfParcial: false, nfSaldo: null} : {...g, [field]: value})
+      : g));
     if(field === "chegouDia"){
       const g = grupos.find(x => x._gid === gid);
       if(g && g.nf){
@@ -2210,6 +2882,7 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
             {dias !== null && campo("Aguardando", <DiasBadge dias={dias}/>)}
           </div>
           {campo("Observação", <textarea value={g.obs || ""} onChange={e => updG(g._gid, "obs", e.target.value)} rows={2} placeholder="Ex: prazo, condição, falta item..." style={{...iSt, resize: "vertical", width: "100%", boxSizing: "border-box", fontFamily: "inherit"}}/>)}
+          {renderIA(g)}
           <div style={{display: "flex", gap: 8, flexWrap: "wrap", marginTop: "auto"}}>
             <button onClick={() => aprovar(g)} style={{background: "#059669", color: "#fff", border: "none", borderRadius: 8, padding: "10px 22px", cursor: "pointer", fontWeight: 800, fontSize: 14}}>✅ Aprovar</button>
             <input id={"img-" + String(g._gid).replace(/\./g, "_")} type="file" accept="application/pdf,image/*" style={{display: "none"}} onChange={e => { trocarImagem(g._gid, e.target.files?.[0]); e.target.value = ""; }}/>
@@ -2259,10 +2932,17 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
             {!g.faturouDia && !g.chegouDia && campo("Cobrar fornecedor", botaoZap(g))}
             {campo("Nº pedido", <input value={g.numeroPedido || ""} onChange={e => updG(g._gid, "numeroPedido", e.target.value)} placeholder="pedido..." style={{...iSt, color: "#a5b4fc", width: 100}}/>)}
             {campo("Faturou", <ChegouInput value={g.faturouDia} onSave={v => updG(g._gid, "faturouDia", v)}/>)}
-            {campo("NF-e (vincular)", <NfLinker g={g} nfs={nfs} onSave={v => updG(g._gid, "nf", v)} navegarParaNF={navegarParaNF}/>)}
+            {campo("NF-e (vincular)", <NfLinker g={g} nfs={nfs} grupos={grupos} onSave={v => updG(g._gid, "nf", v)} navegarParaNF={navegarParaNF}/>)}
             {campo("Chegou", <ChegouInput value={g.chegouDia} onSave={v => updG(g._gid, "chegouDia", v)}/>)}
             {campo("Valor", <input value={g.valor || ""} onChange={e => updG(g._gid, "valor", e.target.value)} placeholder="R$ ..." style={{...iSt, color: "#34d399", width: 105}}/>)}
           </div>
+          {renderSugestaoNF(g)}
+          {renderIA(g)}
+          {g.nf && g.nfParcial && (
+            <div style={{color: "#fbbf24", fontSize: 12, fontWeight: 700}}>
+              ⚠️ Faturamento parcial vinculado{g.nfSaldo != null ? " · saldo sem faturar: " + fmtVal(String(g.nfSaldo)) : ""}
+            </div>
+          )}
           <div style={{display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: "auto"}}>
             <input value={g.obs || ""} onChange={e => updG(g._gid, "obs", e.target.value)} placeholder="Observação..." style={{...iSt, flex: 1, minWidth: 160, color: "#94a3b8"}}/>
             {!g.chegouDia && !g.nf && !g.numeroPedido && !g.faturouDia && (
