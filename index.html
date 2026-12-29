@@ -730,6 +730,55 @@ function DanfeOficial({nf,onClose,fretes=[],navegarParaPedido}){
       +".no-print{display:none!important}</style></head><body>"+content+"</body></html>");
     w.document.close();setTimeout(()=>w.print(),400);
   };
+  const [enviandoZap,setEnviandoZap]=useState(false);
+  const carregarLib=(src)=>new Promise((res,rej)=>{
+    if(document.querySelector('script[src="'+src+'"]'))return res();
+    const sc=document.createElement("script");sc.src=src;sc.onload=res;sc.onerror=rej;
+    document.head.appendChild(sc);
+  });
+  const gerarPdfDanfe=async()=>{
+    await carregarLib("https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js");
+    await carregarLib("https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js");
+    const el=document.getElementById("danfe-oficial");
+    const canvas=await window.html2canvas(el,{scale:2,backgroundColor:"#ffffff"});
+    const {jsPDF}=window.jspdf;
+    const pdf=new jsPDF({unit:"mm",format:"a4"});
+    const largura=210,altura=(canvas.height*largura)/canvas.width;
+    let restante=altura,posicao=0;
+    const img=canvas.toDataURL("image/jpeg",0.92);
+    pdf.addImage(img,"JPEG",0,0,largura,altura);
+    restante-=297;
+    while(restante>0){
+      posicao-=297;pdf.addPage();
+      pdf.addImage(img,"JPEG",0,posicao,largura,altura);
+      restante-=297;
+    }
+    return pdf.output("blob");
+  };
+  const enviarWhatsApp=async()=>{
+    if(enviandoZap)return;
+    setEnviandoZap(true);
+    const nomeArquivo="DANFE-NF-"+String(nf.numero||"").replace(/\D/g,"-")+".pdf";
+    const texto="NF "+nf.numero+" — "+(emit.nome||x.emitente||nf.emitente||"")
+      +(nf.valor?" — "+nf.valor:"")+(nf.emissao?" — emissão "+nf.emissao:"");
+    try{
+      const blob=await gerarPdfDanfe();
+      const arquivo=new File([blob],nomeArquivo,{type:"application/pdf"});
+      if(navigator.canShare&&navigator.canShare({files:[arquivo]})){
+        await navigator.share({files:[arquivo],title:"DANFE NF "+nf.numero,text:texto});
+      }else{
+        // PC: o WhatsApp Web não aceita anexo por link. Baixa o PDF e
+        // abre a escolha de conversa com a mensagem pronta.
+        const a=document.createElement("a");
+        a.href=URL.createObjectURL(blob);a.download=nomeArquivo;a.click();
+        setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+        window.open("https://wa.me/?text="+encodeURIComponent(texto+"\n(Segue o PDF da DANFE em anexo)"),"_blank");
+        alert("Baixei o PDF da DANFE e abri o WhatsApp com a mensagem pronta.\nNa conversa, clica no clipe 📎 e anexa o arquivo "+nomeArquivo+" que acabou de baixar.");
+      }
+    }catch(e){
+      if(e&&e.name!=="AbortError")alert("Não consegui gerar o PDF pra enviar: "+e.message);
+    }finally{setEnviandoZap(false);}
+  };
   const box={border:"1px solid #000",borderRadius:6,padding:"2px 6px 3px",minWidth:0,margin:"0 1px"};
   const rot={fontSize:7,color:"#222",textTransform:"uppercase",lineHeight:1.15};
   const val={fontSize:11.5,fontWeight:700,wordBreak:"break-word",lineHeight:1.2,textAlign:"center"};
@@ -761,6 +810,7 @@ function DanfeOficial({nf,onClose,fretes=[],navegarParaPedido}){
         <div className="no-print" style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:10}}>
           <span style={{color:"#fff",fontWeight:900,fontSize:16}}>📄 DANFE – NF {nf.numero}</span>
           <div style={{display:"flex",gap:8}}>
+            <button onClick={enviarWhatsApp} disabled={enviandoZap} style={{background:"#25d366",color:"#fff",border:"none",padding:"8px 18px",borderRadius:8,cursor:"pointer",fontWeight:800}}>{enviandoZap?"Gerando PDF…":"💬 Enviar no WhatsApp"}</button>
             <button onClick={printDanfe} style={{background:"#cc0000",color:"#fff",border:"none",padding:"8px 18px",borderRadius:8,cursor:"pointer",fontWeight:800}}>🖨️ Imprimir / PDF</button>
             <button onClick={onClose} style={{background:"#333",color:"#fff",border:"none",padding:"8px 18px",borderRadius:8,cursor:"pointer",fontWeight:700}}>✕ Fechar</button>
           </div>
