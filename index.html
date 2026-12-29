@@ -31,7 +31,7 @@ select option{background:#1a1a1a;color:#e2e8f0;}
 <body>
 <div id="root"><div style="padding:24px;color:#e2e8f0;font:600 14px Segoe UI,Arial,sans-serif">Carregando Controle Diário… Se esta mensagem não mudar, verifique a conexão com a internet e recarregue a página.</div></div>
 <script type="text/babel">
-const {useState,useEffect,useRef}=React;
+const {useState,useEffect,useRef,useMemo}=React;
 // Versão com IA: lê a cotação no Apps Script e sugere a NF faturada.
 // Imagens das cotações, prévia e visual permanecem como estavam.
 
@@ -274,7 +274,7 @@ function parseCotacaoOCR(texto){
   const dados={fornecedor:null,cnpjFornecedor:null,representante:null,vendedor:null,marca:null,
     cliente:null,cnpjCliente:null,numCotacao:null,numeroPedido:null,dataCotacao:null,
     valorTotal:null,prazoDias:[],parcelas:[],frete:null,itens:[],observacoes:null,fonteLeitura:"OCR"};
-  let m=tudo.match(/(?:proposta|cota[cç][aã]o|or[cç]amento)(?:\s+comercial)?\s*(?:n[º°o.]?|numero|número)?\s*[:#]?\s*(\d{2,})/i);
+  let m=tudo.match(/(?:proposta|cota[cç][aã]o|or[cç]amento)(?:\s+(?:comercial|de|venda))*\s*(?:n[º°o.]?|numero|número)?\s*[:#]?\s*(\d{2,})/i);
   if(m)dados.numCotacao=m[1];
   m=tudo.match(/vendedor\(?a?\)?\s*[:\-]?\s*([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ ]{2,40})/i);
   if(m){dados.vendedor=m[1].trim();dados.representante=dados.vendedor;}
@@ -393,6 +393,36 @@ async function prepararImagemOCR(blob,modo){
   return new Promise((resolve,reject)=>
     canvas.toBlob(b=>b?resolve(b):reject(new Error("Falha ao preparar imagem")),"image/png"));
 }
+
+// Leitura básica: quando não dá para montar os itens, pelo menos guarda
+// preço total, número, data e prazo para já ajudar na associação.
+function parseBasicoOCR(texto){
+  const t=String(texto||"");
+  const dados={fornecedor:null,cnpjFornecedor:null,representante:null,vendedor:null,marca:null,
+    cliente:null,cnpjCliente:null,numCotacao:null,numeroPedido:null,dataCotacao:null,
+    valorTotal:null,prazoDias:[],parcelas:[],frete:null,itens:[],observacoes:null,fonteLeitura:"OCR básico"};
+  let m=t.match(/(?:proposta|cota[cç][aã]o|or[cç]amento)(?:\s+(?:comercial|de|venda))*\s*(?:n[º°o.]?|numero|número)?\s*[:#]?\s*(\d{2,})/i);
+  if(m)dados.numCotacao=m[1];
+  m=t.match(/\b(\d{2}\/\d{2}\/\d{4})\b/);
+  if(m)dados.dataCotacao=m[1];
+  const prazos=new Set();
+  for(const mm of t.matchAll(/\b(\d{1,3})\s*dias?\b/gi))prazos.add(parseInt(mm[1],10));
+  dados.prazoDias=[...prazos].filter(x=>x>0&&x<=365).sort((a,b)=>a-b);
+  // preço: valor perto de "total", senão o maior valor que se repete
+  const pertoTotal=t.match(/total[^\d]{0,30}(\d{1,3}(?:\.\d{3})*,\d{2})/i);
+  if(pertoTotal)dados.valorTotal=ocrNumero(pertoTotal[1]);
+  if(dados.valorTotal===null){
+    const valores=[...t.matchAll(/\d{1,3}(?:\.\d{3})*,\d{2}/g)].map(x=>ocrNumero(x[0])).filter(x=>x&&x>0);
+    if(valores.length){
+      const freq={};valores.forEach(v=>{freq[v]=(freq[v]||0)+1;});
+      const repetidos=valores.filter(v=>freq[v]>=2);
+      dados.valorTotal=Math.max(...(repetidos.length?repetidos:valores));
+    }
+  }
+  validarLeitura(dados);
+  dados.qualidadeLeitura.avisos.push("leitura básica: só preço e informações principais");
+  return dados;
+}
 async function lerCotacaoComOCR(blob){
   if((blob.type||"")==="application/pdf")
     throw new Error("PDF precisa da chave Gemini nas configurações (OCR local é só para imagem)");
@@ -411,16 +441,25 @@ async function lerCotacaoComOCR(blob){
     }
     // 1ª passada: imagem como veio. Se a qualidade ficar baixa, tenta
     // cópias tratadas e fica com a leitura que fechar melhor as contas.
-    let melhor=parseCotacaoOCR(await reconhecer(blob));
+    const textos=[];
+    const texto1=await reconhecer(blob);textos.push(texto1);
+    let melhor=parseCotacaoOCR(texto1);
     let tentativas=1;
     for(const modo of ["cinza","binario"]){
       if(melhor.qualidadeLeitura.score>=90)break;
       try{
         const copia=await prepararImagemOCR(blob,modo);
-        const dados=parseCotacaoOCR(await reconhecer(copia));
+        const texto=await reconhecer(copia);textos.push(texto);
+        const dados=parseCotacaoOCR(texto);
         tentativas++;
         if(dados.qualidadeLeitura.score>melhor.qualidadeLeitura.score)melhor=dados;
       }catch{}
+    }
+    if(!melhor.itens.length&&melhor.valorTotal===null){
+      for(const texto of textos){
+        const basico=parseBasicoOCR(texto);
+        if(basico.valorTotal!==null){melhor=basico;break;}
+      }
     }
     melhor.tentativasOCR=tentativas;
     if(!melhor.itens.length&&melhor.valorTotal===null)
@@ -551,9 +590,59 @@ function parseXML(xmlText){
       };
     });
     const tot=doc.getElementsByTagNameNS(ns,"ICMSTot")[0];
-    const totais={vProd:fmtVal(g("vProd",tot)),vFrete:fmtVal(g("vFrete",tot)),vDesc:fmtVal(g("vDesc",tot)),vIPI:fmtVal(g("vIPI",tot)),vPIS:fmtVal(g("vPIS",tot)),vCOFINS:fmtVal(g("vCOFINS",tot)),vNF:fmtVal(g("vNF",tot))};
+    const totais={vProd:fmtVal(g("vProd",tot)),vFrete:fmtVal(g("vFrete",tot)),vDesc:fmtVal(g("vDesc",tot)),vIPI:fmtVal(g("vIPI",tot)),vPIS:fmtVal(g("vPIS",tot)),vCOFINS:fmtVal(g("vCOFINS",tot)),vNF:fmtVal(g("vNF",tot)),vBC:fmtVal(g("vBC",tot)),vICMS:fmtVal(g("vICMS",tot))};
     const infCpl=g("infCpl")||"";
-    return{numero,emissao,emitente,emitCNPJ,emitCidade,destNome,destCNPJ,destCidade,valor,chNFe,natureza,transportadora,transCNPJ,modFrete,qVol,pesoB,pesoL,nVol,dups,itens,totais,infCpl,xmlOk:true};
+    const enderFmt=(n)=>n?[g("xLgr",n),g("nro",n),g("xBairro",n),g("xMun",n)+(g("UF",n)?" / "+g("UF",n):""),g("CEP",n)?"CEP "+g("CEP",n):""].filter(Boolean).join(", "):"";
+    const emitEndereco=enderFmt(emitEnder), destEndereco=enderFmt(destEnder);
+    const emitFone=g("fone",emitEnder)?"Fone: "+g("fone",emitEnder):"";
+    const emitIE=g("IE",emitNode), destIE=g("IE",destNode);
+    const tpNF=g("tpNF");
+    const protocolo=g("nProt");
+    const dhRecbto=g("dhRecbto");
+    const protocoloData=dhRecbto?(()=>{const d=new Date(dhRecbto);return String(d.getDate()).padStart(2,"0")+"/"+String(d.getMonth()+1).padStart(2,"0")+"/"+d.getFullYear()+" "+String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0");})():"";
+    // dados completos para a folha DANFE fiel ao XML
+    const fmtDT=(v)=>{if(!v)return "";const d=new Date(v);return isNaN(d)?v:String(d.getDate()).padStart(2,"0")+"/"+String(d.getMonth()+1).padStart(2,"0")+"/"+d.getFullYear()+" "+String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")+":"+String(d.getSeconds()).padStart(2,"0");};
+    const enderObj=(n)=>n?{lgr:g("xLgr",n),nro:g("nro",n),cpl:g("xCpl",n),bairro:g("xBairro",n),mun:g("xMun",n),uf:g("UF",n),cep:g("CEP",n),fone:g("fone",n)}:{};
+    const fatNode=doc.getElementsByTagNameNS(ns,"fat")[0];
+    const danfe={
+      ide:{natOp:g("natOp"),mod:g("mod"),serie:g("serie"),nNF:g("nNF"),dhEmi:fmtDT(g("dhEmi")),dhSaiEnt:fmtDT(g("dhSaiEnt")),tpNF:g("tpNF"),finNFe:g("finNFe")},
+      emit:{nome:emitente,fant:g("xFant",emitNode),cnpj:emitCNPJ,ie:emitIE,iest:g("IEST",emitNode),crt:g("CRT",emitNode),ender:enderObj(emitEnder)},
+      dest:{nome:destNome,cnpj:destCNPJ,ie:destIE,email:g("email",destNode),ender:enderObj(destEnder)},
+      fatura:fatNode?{nFat:g("nFat",fatNode),vOrig:fmtVal(g("vOrig",fatNode)),vDesc:fmtVal(g("vDesc",fatNode)),vLiq:fmtVal(g("vLiq",fatNode))}:null,
+      pagamentos:[...doc.getElementsByTagNameNS(ns,"detPag")].map(pg=>({tPag:g("tPag",pg),vPag:fmtVal(g("vPag",pg))})),
+      totaisFull:Object.fromEntries(["vBC","vICMS","vICMSDeson","vFCP","vBCST","vST","vFCPST","vProd","vFrete","vSeg","vDesc","vII","vIPI","vIPIDevol","vPIS","vCOFINS","vOutro","vNF","vTotTrib","vICMSUFDest","vICMSUFRemet","vFCPUFDest"].map(k=>[k,fmtVal(g(k,tot))])),
+      transp:{modFrete:g("modFrete"),nome:transportadora,cnpj:transCNPJ,ie:g("IE",transpNode),ender:g("xEnder",transpNode),mun:g("xMun",transpNode),uf:g("UF",transpNode),qVol,esp:g("esp",volNode),marca:g("marca",volNode),nVol,pesoL,pesoB},
+      itensFull:[...doc.getElementsByTagNameNS(ns,"det")].map(det=>{
+        const prod=det.getElementsByTagNameNS(ns,"prod")[0];
+        const imp=det.getElementsByTagNameNS(ns,"imposto")[0];
+        const icmsNode=imp?.getElementsByTagNameNS(ns,"ICMS")[0]?.firstElementChild;
+        const ipiNode=imp?.getElementsByTagNameNS(ns,"IPI")[0];
+        const pisNode=imp?.getElementsByTagNameNS(ns,"PIS")[0]?.firstElementChild;
+        const cofNode=imp?.getElementsByTagNameNS(ns,"COFINS")[0]?.firstElementChild;
+        return{codigo:g("cProd",prod),descricao:g("xProd",prod),ncm:g("NCM",prod),cest:g("CEST",prod),cfop:g("CFOP",prod),unid:g("uCom",prod),qtd:g("qCom",prod),vUnit:fmtVal(g("vUnCom",prod)),vProd:fmtVal(g("vProd",prod)),
+          orig:g("orig",icmsNode),cst:g("CST",icmsNode)||g("CSOSN",icmsNode),
+          vBC:fmtVal(g("vBC",icmsNode)),pICMS:g("pICMS",icmsNode),vICMS:fmtVal(g("vICMS",icmsNode)),
+          pIPI:g("pIPI",ipiNode),vIPI:fmtVal(g("vIPI",ipiNode)),
+          pPIS:g("pPIS",pisNode),vPIS:fmtVal(g("vPIS",pisNode)),
+          pCOFINS:g("pCOFINS",cofNode),vCOFINS:fmtVal(g("vCOFINS",cofNode)),
+          qtdRaw:g("qCom",prod),vUnitRaw:g("vUnCom",prod),
+          lotes:[...det.getElementsByTagNameNS(ns,"rastro")].map(r=>({nLote:g("nLote",r),qLote:g("qLote",r),dFab:g("dFab",r),dVal:g("dVal",r)})),
+          ibscbs:(()=>{const ib=imp?.getElementsByTagNameNS(ns,"IBSCBS")[0];if(!ib)return null;
+            return{cst:g("CST",ib),cClassTrib:g("cClassTrib",ib),vBC:fmtVal(g("vBC",ib)),
+              pCBS:g("pCBS",ib),vCBS:fmtVal(g("vCBS",ib)),
+              pIBSUF:g("pIBSUF",ib),vIBSUF:fmtVal(g("vIBSUF",ib)),
+              pIBSMun:g("pIBSMun",ib),vIBSMun:fmtVal(g("vIBSMun",ib))};})()};
+      }),
+      infAdFisco:g("infAdFisco")||"",infCpl,
+      entrega:(()=>{const en=doc.getElementsByTagNameNS(ns,"entrega")[0];if(!en)return null;
+        const ee=doc.getElementsByTagNameNS(ns,"enderEntrega")[0]||en;
+        return{nome:g("xNome",en),cnpj:g("CNPJ",en)||g("CPF",en),ie:g("IE",en),
+          ender:{lgr:g("xLgr",ee),nro:g("nro",ee),cpl:g("xCpl",ee),bairro:g("xBairro",ee),mun:g("xMun",ee),uf:g("UF",ee),cep:g("CEP",ee),fone:g("fone",ee)}};})(),
+      emitIM:g("IM",emitNode),
+      ibscbsTot:(()=>{const t2=doc.getElementsByTagNameNS(ns,"IBSCBSTot")[0];if(!t2)return null;
+        return{vBC:fmtVal(g("vBCIBSCBS",t2)),vCBS:fmtVal(g("vCBS",t2)),vIBSUF:fmtVal(g("vIBSUF",t2)),vIBSMun:fmtVal(g("vIBSMun",t2)),vIS:fmtVal(g("vIS",t2))};})(),
+    };
+    return{numero,emissao,emitente,emitCNPJ,emitCidade,emitEndereco,emitFone,emitIE,destNome,destCidade,destEndereco,destCNPJ,destIE,tpNF,protocolo,protocoloData,danfe,valor,chNFe,natureza,transportadora,transCNPJ,modFrete,qVol,pesoB,pesoL,nVol,dups,itens,totais,infCpl,xmlOk:true};
   }catch(e){return null;}
 }
 
@@ -603,6 +692,357 @@ function parseCTe(xmlText){
     const qtCarga=g("qCarga"); const vCarga=g("vCarga")?fmtVal(g("vCarga")):"";
     return{numero,emissao,transportadora,emitCNPJ,origem,destino,valor,chCTe,remetente,nfsVinculadas,qtCarga,vCarga,cteOk:true};
   }catch(e){return null;}
+}
+
+// ---------- DANFE igual à conversão em PDF, direto do XML ----------
+// Mesmo desenho dos conversores (fsist e afins): caixas arredondadas,
+// valores centrados em negrito, local de entrega, IBS/CBS e lotes.
+function DanfeOficial({nf,onClose,fretes=[],navegarParaPedido}){
+  const x=nf.xmlData||{};
+  const d=x.danfe||{};
+  const ide=d.ide||{},emit=d.emit||{},dest=d.dest||{},tr=d.transp||{},ent=d.entrega;
+  const tot=d.totaisFull||x.totais||{};
+  const ibsTot=d.ibscbsTot;
+  const itens=(d.itensFull&&d.itensFull.length)?d.itensFull:(x.itens||[]);
+  const numRaw=ide.nNF||(nf.numero||x.numero||"").split("/")[0];
+  const numeroFmt=String(numRaw).padStart(9,"0").replace(/(\d{3})(\d{3})(\d{3})/,"$1.$2.$3");
+  const serie=String(ide.serie||(nf.numero||x.numero||"").split("/")[1]||"").padStart(3,"0");
+  const chave=String(x.chNFe||"").replace(/\D/g,"");
+  const chaveFmt=chave.replace(/(\d{4})(?=\d)/g,"$1 ");
+  const semRS=(v)=>String(v||"").replace(/^R\$\s*/,"");
+  const fmtCNPJ=(v)=>{
+    const s=String(v||"").replace(/\D/g,"");
+    if(s.length===14)return s.replace(/(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})/,"$1.$2.$3/$4-$5");
+    if(s.length===11)return s.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/,"$1.$2.$3-$4");
+    return v||"";
+  };
+  const fmtCEP=(v)=>{const s=String(v||"").replace(/\D/g,"");return s.length===8?s.slice(0,5)+"-"+s.slice(5):v||"";};
+  const fmtData=(v)=>{const m=String(v||"").match(/^(\d{4})-(\d{2})-(\d{2})/);return m?m[3]+"/"+m[2]+"/"+m[1]:(v||"");};
+  const enderLinha=(e)=>e?[e.lgr,e.nro,e.cpl].filter(Boolean).join(", "):"";
+  const printDanfe=()=>{
+    const w=window.open("","_blank","width=1100,height=800");
+    if(!w)return;
+    const content=document.getElementById("danfe-oficial").innerHTML;
+    w.document.write("<html><head><title>DANFE "+nf.numero+"</title><style>"
+      +"@page{size:A4;margin:7mm}*{box-sizing:border-box;margin:0;padding:0}"
+      +"body{font-family:Arial,sans-serif;font-size:11px;color:#000;background:#fff}"
+      +"table{width:100%;border-collapse:collapse}td,th{border:1px solid #000;padding:2px 4px;font-size:9px}"
+      +".no-print{display:none!important}</style></head><body>"+content+"</body></html>");
+    w.document.close();setTimeout(()=>w.print(),400);
+  };
+  const box={border:"1px solid #000",borderRadius:6,padding:"2px 6px 3px",minWidth:0,margin:"0 1px"};
+  const rot={fontSize:7,color:"#222",textTransform:"uppercase",lineHeight:1.15};
+  const val={fontSize:11.5,fontWeight:700,wordBreak:"break-word",lineHeight:1.2,textAlign:"center"};
+  const campo=(label,valor,flex,align)=>(
+    <div style={{...box,flex:flex||1}}>
+      <div style={rot}>{label}</div>
+      <div style={{...val,textAlign:align||"center"}}>{valor||" "}</div>
+    </div>
+  );
+  const titulo=(t)=>(
+    <div style={{fontSize:10,fontWeight:800,margin:"7px 0 1px",textTransform:"uppercase"}}>{t}</div>
+  );
+  const linha=(...campos)=><div style={{display:"flex",marginBottom:2}}>{campos}</div>;
+  const barras=[];
+  for(let i=0;i<chave.length;i+=2){
+    const par=Number(chave.slice(i,i+2)||0);
+    barras.push(<span key={i} style={{display:"inline-block",height:52,background:"#000",width:1+(par%3),marginRight:1+(par%2)}}/>);
+  }
+  const crtNome={"1":"1 - SIMPLES NACIONAL","2":"2 - SIMPLES NACIONAL - EXCESSO DE SUBLIMITE","3":"3 - REGIME NORMAL","4":"4 - MEI"};
+  const modFreteNome={"0":"0-Por conta do Emit","1":"1-Por conta do Dest","2":"2-Por conta de Terc","3":"3-Próprio Remetente","4":"4-Próprio Destinatário","9":"9-Sem Transporte"};
+  const dhEmi=ide.dhEmi||x.emissao||nf.emissao||"";
+  const dataEmi=dhEmi.split(" ")[0];
+  const dhSai=ide.dhSaiEnt||"";
+  const semDanfe=!x.danfe;
+  return(
+    <div onMouseDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}
+      style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.88)",zIndex:1200,overflowY:"auto",padding:"16px 10px"}}>
+      <div style={{maxWidth:1000,margin:"0 auto"}}>
+        <div className="no-print" style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:10}}>
+          <span style={{color:"#fff",fontWeight:900,fontSize:16}}>📄 DANFE – NF {nf.numero}</span>
+          <div style={{display:"flex",gap:8}}>
+            <button onClick={printDanfe} style={{background:"#cc0000",color:"#fff",border:"none",padding:"8px 18px",borderRadius:8,cursor:"pointer",fontWeight:800}}>🖨️ Imprimir / PDF</button>
+            <button onClick={onClose} style={{background:"#333",color:"#fff",border:"none",padding:"8px 18px",borderRadius:8,cursor:"pointer",fontWeight:700}}>✕ Fechar</button>
+          </div>
+        </div>
+        {semDanfe&&(
+          <div className="no-print" style={{background:"#1a1000",border:"1px solid #f59e0b",borderRadius:8,padding:"8px 12px",color:"#fbbf24",fontSize:12,marginBottom:10}}>
+            ⚠️ Esta NF foi importada antes da folha completa — por isso tem campo em branco. Importe o XML dela de novo que preenche tudo igual à conversão.
+          </div>
+        )}
+        <div id="danfe-oficial" style={{background:"#fff",color:"#000",fontFamily:"Arial,sans-serif",fontSize:11,padding:"10px 12px"}}>
+          {/* canhoto */}
+          <div style={{display:"flex",border:"1px solid #000",borderRadius:6}}>
+            <div style={{flex:4.6,padding:"4px 7px",borderRight:"1px solid #000"}}>
+              <div style={{fontSize:9.5,lineHeight:1.3}}>RECEBEMOS DE {emit.nome||x.emitente||nf.emitente||""} OS PRODUTOS E/OU SERVIÇOS CONSTANTES DA NOTA FISCAL ELETRÔNICA INDICADA ABAIXO. EMISSÃO: {dataEmi} VALOR TOTAL: {semRS(tot.vNF||x.valor||nf.valor)} DESTINATÁRIO: {dest.nome||x.destNome||""}{ent&&ent.ender?" - "+enderLinha(ent.ender)+" "+(ent.ender.mun||"")+"-"+(ent.ender.uf||""):""}</div>
+              <div style={{display:"flex",gap:0,marginTop:12,fontSize:7.5,color:"#222"}}>
+                <span style={{flex:1,borderTop:"1px solid #000",borderRight:"1px solid #000",padding:"2px 4px"}}>DATA DE RECEBIMENTO</span>
+                <span style={{flex:2.4,borderTop:"1px solid #000",padding:"2px 4px"}}>IDENTIFICAÇÃO E ASSINATURA DO RECEBEDOR</span>
+              </div>
+            </div>
+            <div style={{flex:1,textAlign:"center",padding:"4px 7px"}}>
+              <div style={{fontWeight:900,fontSize:17}}>NF-e</div>
+              <div style={{fontWeight:700,fontSize:11}}>Nº. {numeroFmt}</div>
+              <div style={{fontSize:11}}>Série {serie}</div>
+            </div>
+          </div>
+          <div style={{borderTop:"1px dashed #000",margin:"5px 0"}}/>
+          {/* cabeçalho */}
+          <div style={{display:"flex",border:"1px solid #000",borderRadius:6}}>
+            <div style={{flex:2.2,padding:"5px 8px",borderRight:"1px solid #000",textAlign:"center"}}>
+              <div style={{fontSize:8,fontStyle:"italic"}}>IDENTIFICAÇÃO DO EMITENTE</div>
+              <div style={{fontWeight:900,fontSize:14.5,lineHeight:1.2,marginTop:10}}>{emit.nome||x.emitente||nf.emitente||""}</div>
+              <div style={{fontSize:10.5,marginTop:5,lineHeight:1.35}}>
+                {enderLinha(emit.ender)||x.emitEndereco||""}<br/>
+                {emit.ender&&emit.ender.bairro?emit.ender.bairro+" - ":""}{emit.ender&&emit.ender.cep?fmtCEP(emit.ender.cep):""}<br/>
+                {emit.ender&&emit.ender.mun?emit.ender.mun+" - "+emit.ender.uf:""}{emit.ender&&emit.ender.fone?" Fone/Fax: "+emit.ender.fone:""}
+              </div>
+            </div>
+            <div style={{flex:1.05,textAlign:"center",padding:"5px 8px",borderRight:"1px solid #000"}}>
+              <div style={{fontWeight:900,fontSize:20,letterSpacing:1}}>DANFE</div>
+              <div style={{fontSize:9,lineHeight:1.3}}>Documento Auxiliar da Nota<br/>Fiscal Eletrônica</div>
+              <div style={{display:"flex",justifyContent:"center",alignItems:"center",gap:10,marginTop:7,fontSize:10,textAlign:"left"}}>
+                <span>0 - ENTRADA<br/>1 - SAÍDA</span>
+                <span style={{border:"1px solid #000",borderRadius:4,padding:"3px 9px",fontWeight:900,fontSize:14}}>{ide.tpNF||x.tpNF||"1"}</span>
+              </div>
+              <div style={{fontWeight:800,fontSize:12,marginTop:7}}>Nº. {numeroFmt}</div>
+              <div style={{fontSize:11}}>Série {serie}</div>
+              <div style={{fontSize:9.5,fontStyle:"italic"}}>Folha 1/1</div>
+            </div>
+            <div style={{flex:2.3,padding:"5px 8px"}}>
+              <div style={{textAlign:"center",lineHeight:0,minHeight:52}}>{barras}</div>
+              <div style={{borderTop:"1px solid #000",marginTop:5,paddingTop:3}}>
+                <div style={rot}>Chave de acesso</div>
+                <div style={{fontSize:11.5,fontWeight:700,textAlign:"center"}}>{chaveFmt}</div>
+              </div>
+              <div style={{borderTop:"1px solid #000",marginTop:4,paddingTop:3,fontSize:9.5,textAlign:"center",lineHeight:1.35}}>
+                Consulta de autenticidade no portal nacional da NF-e<br/>
+                www.nfe.fazenda.gov.br/portal ou no site da Sefaz Autorizadora
+              </div>
+            </div>
+          </div>
+          <div style={{display:"flex",marginTop:2}}>
+            {campo("Natureza da operação",ide.natOp||x.natureza||nf.natureza,3.4)}
+            {campo("Protocolo de autorização de uso",(x.protocolo||"")+(x.protocoloData?" - "+x.protocoloData:""),2.2)}
+          </div>
+          <div style={{display:"flex",marginTop:2}}>
+            {campo("Inscrição estadual",emit.ie||x.emitIE,1.5)}
+            {campo("Inscrição municipal",d.emitIM,1.5)}
+            {campo("Inscrição estadual do subst. tribut.",emit.iest,1.7)}
+            {campo("CNPJ / CPF",fmtCNPJ(emit.cnpj||x.emitCNPJ),1.5)}
+          </div>
+          <div style={{display:"flex",marginTop:2}}>
+            {campo("Código do regime tributário",crtNome[emit.crt]||emit.crt,3)}
+            {campo("Tipo de regime de apuração do IBS e da CBS","",3)}
+          </div>
+          {titulo("Destinatário / Remetente")}
+          {linha(
+            campo("Nome / Razão social",dest.nome||x.destNome,3.6,"left"),
+            campo("CNPJ / CPF",fmtCNPJ(dest.cnpj||x.destCNPJ),1.5),
+            campo("Data da emissão",dataEmi,1.1)
+          )}
+          {linha(
+            campo("Endereço",enderLinha(dest.ender)||x.destEndereco,3.6,"left"),
+            campo("Bairro / Distrito",dest.ender&&dest.ender.bairro,1.5),
+            campo("CEP",fmtCEP(dest.ender&&dest.ender.cep),0.9),
+            campo("Data da saída/entrada",dhSai.split(" ")[0],1.1)
+          )}
+          {linha(
+            campo("Município",dest.ender&&dest.ender.mun||x.destCidade,2.6,"left"),
+            campo("UF",dest.ender&&dest.ender.uf,0.45),
+            campo("Fone / Fax",dest.ender&&dest.ender.fone,1.2),
+            campo("Inscrição estadual",dest.ie||x.destIE,1.3),
+            campo("Hora da saída/entrada",dhSai.split(" ")[1]||"",1.1)
+          )}
+          {ent&&(
+            <div>
+              {titulo("Informações do local de entrega")}
+              {linha(
+                campo("Nome / Razão social",ent.nome,3.6,"left"),
+                campo("CNPJ / CPF",fmtCNPJ(ent.cnpj),1.5),
+                campo("Inscrição estadual",ent.ie,1.1)
+              )}
+              {linha(
+                campo("Endereço",enderLinha(ent.ender),3.6,"left"),
+                campo("Bairro / Distrito",ent.ender&&ent.ender.bairro,1.5),
+                campo("CEP",fmtCEP(ent.ender&&ent.ender.cep),1.1)
+              )}
+              {linha(
+                campo("Município",ent.ender&&ent.ender.mun,4.2,"left"),
+                campo("UF",ent.ender&&ent.ender.uf,0.45),
+                campo("Fone / Fax",ent.ender&&ent.ender.fone,1.5)
+              )}
+            </div>
+          )}
+          {(x.dups&&x.dups.length>0)&&(
+            <div>
+              {titulo("Fatura / Duplicata")}
+              <div style={{display:"flex",flexWrap:"wrap",gap:2}}>
+                {x.dups.map((dup,i)=>(
+                  <div key={i} style={{...box,minWidth:118,fontSize:9.5,lineHeight:1.35}}>
+                    <div>Num. <span style={{float:"right",fontWeight:700}}>{String(dup.nDup||i+1).padStart(3,"0")}</span></div>
+                    <div>Venc. <span style={{float:"right",fontWeight:700}}>{fmtData(dup.dVenc)}</span></div>
+                    <div>Valor <span style={{float:"right",fontWeight:700}}>{semRS(dup.vDup)}</span></div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {titulo("Cálculo do imposto")}
+          {linha(
+            campo("Base de cálc. do ICMS",semRS(tot.vBC)),
+            campo("Valor do ICMS",semRS(tot.vICMS)),
+            campo("Base de cálc. ICMS S.T.",semRS(tot.vBCST)),
+            campo("Valor do ICMS subst.",semRS(tot.vST)),
+            campo("V. imp. importação",semRS(tot.vII)),
+            campo("V. ICMS UF remet.",semRS(tot.vICMSUFRemet)),
+            campo("V. FCP UF dest.",semRS(tot.vFCPUFDest)),
+            campo("Valor do PIS",semRS(tot.vPIS)),
+            campo("V. total produtos",semRS(tot.vProd))
+          )}
+          {linha(
+            campo("Valor do frete",semRS(tot.vFrete)),
+            campo("Valor do seguro",semRS(tot.vSeg)),
+            campo("Desconto",semRS(tot.vDesc)),
+            campo("Outras despesas",semRS(tot.vOutro)),
+            campo("Valor total IPI",semRS(tot.vIPI)),
+            campo("V. ICMS UF dest.",semRS(tot.vICMSUFDest)),
+            campo("V. tot. trib.",semRS(tot.vTotTrib)),
+            campo("Valor da COFINS",semRS(tot.vCOFINS)),
+            campo("V. total da nota",semRS(tot.vNF||x.valor||nf.valor))
+          )}
+          {ibsTot&&(
+            <div>
+              {titulo("Total do IBS / CBS / IS")}
+              {linha(
+                campo("Valor da CBS",semRS(ibsTot.vCBS),1.4),
+                campo("Valor do IBS UF",semRS(ibsTot.vIBSUF),1.4),
+                campo("Valor do IBS município",semRS(ibsTot.vIBSMun),1.4),
+                campo("Valor do imposto seletivo",semRS(ibsTot.vIS),1.4)
+              )}
+            </div>
+          )}
+          {titulo("Transportador / Volumes transportados")}
+          {linha(
+            campo("Nome / Razão social",tr.nome||x.transportadora,3,"left"),
+            campo("Frete",modFreteNome[tr.modFrete]||x.modFrete,1.3),
+            campo("Código ANTT","",0.9),
+            campo("Placa do veículo","",1),
+            campo("UF","",0.4),
+            campo("CNPJ / CPF",fmtCNPJ(tr.cnpj||x.transCNPJ),1.4)
+          )}
+          {linha(
+            campo("Endereço",tr.ender,3,"left"),
+            campo("Município",tr.mun,2),
+            campo("UF",tr.uf,0.4),
+            campo("Inscrição estadual",tr.ie,1.4)
+          )}
+          {linha(
+            campo("Quantidade",tr.qVol||x.qVol),
+            campo("Espécie",tr.esp),
+            campo("Marca",tr.marca),
+            campo("Numeração",tr.nVol||x.nVol),
+            campo("Peso bruto",tr.pesoB||x.pesoB),
+            campo("Peso líquido",tr.pesoL||x.pesoL)
+          )}
+          {titulo("Dados dos produtos / Serviços")}
+          <div style={{overflowX:"auto"}}>
+            <table style={{width:"100%",borderCollapse:"collapse",fontSize:9}}>
+              <thead><tr style={{background:"#e8e8e8"}}>
+                {["Descrição do produto / serviço","CST / CFOP","Qtd / UN","Vlr unit","Vlr total","Bases de cálculo","Alíquotas","Valor dos tributos"].map(h=>(
+                  <th key={h} style={{border:"1px solid #000",padding:"3px 4px",textAlign:"center",fontSize:8,textTransform:"uppercase"}}>{h}</th>
+                ))}
+              </tr></thead>
+              <tbody>
+                {itens.map((it,i)=>{
+                  const ib=it.ibscbs||{};
+                  const pct=(v)=>v?Number(v).toFixed(2).replace(".",",")+"%":"";
+                  const tribLinha=(rotulo,valor)=>(
+                    <div style={{display:"flex",justifyContent:"space-between",gap:6}}>
+                      <span>{rotulo}</span><span>{semRS(valor)||""}</span>
+                    </div>
+                  );
+                  return(
+                    <tr key={i} style={{background:i%2?"#f2f2f2":"#fff",verticalAlign:"top"}}>
+                      <td style={{border:"1px solid #000",padding:"3px 4px",minWidth:230}}>
+                        <b>{it.descricao}</b><br/>
+                        CÓD. {it.codigo}  NCM {it.ncm}
+                        {ib.cClassTrib?<span><br/>cClassTrib {ib.cClassTrib}</span>:null}
+                        {(it.lotes||[]).map((l,j)=>(
+                          <div key={j}>Lote: {l.nLote} Quant: {l.qLote} Fab: {fmtData(l.dFab)} Val: {fmtData(l.dVal)}</div>
+                        ))}
+                      </td>
+                      <td style={{border:"1px solid #000",padding:"3px 4px",whiteSpace:"nowrap"}}>
+                        CST ....... {(it.orig||"")+(it.cst||"")}<br/>CFOP  {it.cfop}
+                      </td>
+                      <td style={{border:"1px solid #000",padding:"3px 4px",textAlign:"right",whiteSpace:"nowrap"}}>
+                        {it.qtdRaw?Number(it.qtdRaw).toFixed(4).replace(".",","):it.qtd}<br/>{it.unid}
+                      </td>
+                      <td style={{border:"1px solid #000",padding:"3px 4px",textAlign:"right"}}>
+                        {it.vUnitRaw?Number(it.vUnitRaw).toFixed(4).replace(".",","):semRS(it.vUnit)}
+                      </td>
+                      <td style={{border:"1px solid #000",padding:"3px 4px",textAlign:"right"}}>{semRS(it.vProd)}</td>
+                      <td style={{border:"1px solid #000",padding:"3px 4px",minWidth:130}}>
+                        {tribLinha("ICMS ....................",it.vBC)}
+                        {ib.vBC?tribLinha("IBS / CBS ............",ib.vBC):null}
+                        {tribLinha("IS","")}
+                        {tribLinha("IPI","")}
+                      </td>
+                      <td style={{border:"1px solid #000",padding:"3px 4px",minWidth:150}}>
+                        <div style={{display:"flex",justifyContent:"space-between",gap:6}}>
+                          <span>ICMS ........ {pct(it.pICMS)}</span><span>CBS  {pct(ib.pCBS)}</span>
+                        </div>
+                        <div style={{display:"flex",justifyContent:"space-between",gap:6}}>
+                          <span>IBS UF ...... {pct(ib.pIBSUF)}</span><span>IPI</span>
+                        </div>
+                        <div style={{display:"flex",justifyContent:"space-between",gap:6}}>
+                          <span>IBS MUN .. {pct(ib.pIBSMun)}</span><span>IS</span>
+                        </div>
+                      </td>
+                      <td style={{border:"1px solid #000",padding:"3px 4px",minWidth:170}}>
+                        <div style={{display:"flex",justifyContent:"space-between",gap:6}}>
+                          <span>ICMS .................. {semRS(it.vICMS)}</span><span>CBS .............. {semRS(ib.vCBS)}</span>
+                        </div>
+                        <div style={{display:"flex",justifyContent:"space-between",gap:6}}>
+                          <span>IBS UF ............... {semRS(ib.vIBSUF)}</span><span>IPI</span>
+                        </div>
+                        <div style={{display:"flex",justifyContent:"space-between",gap:6}}>
+                          <span>IBS MUN ............ {semRS(ib.vIBSMun)}</span><span>IS</span>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {!itens.length&&(
+                  <tr><td colSpan={8} style={{border:"1px solid #000",padding:8,textAlign:"center"}}>
+                    Sem itens: importe o XML desta NF para ver os produtos.
+                  </td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          {titulo("Dados adicionais")}
+          <div style={{display:"flex"}}>
+            <div style={{...box,flex:3,minHeight:56}}>
+              <div style={rot}>Informações complementares</div>
+              <div style={{fontSize:10,whiteSpace:"pre-wrap",wordBreak:"break-word",lineHeight:1.35}}>
+                {(d.infCpl||x.infCpl)?"Inf. Contribuinte: "+(d.infCpl||x.infCpl):""}
+                {d.infAdFisco?"\n"+d.infAdFisco:""}
+                {tot.vTotTrib?"\nValor Aproximado dos Tributos : "+semRS(tot.vTotTrib):""}
+              </div>
+            </div>
+            <div style={{...box,flex:1.3,minHeight:56}}>
+              <div style={rot}>Reservado ao fisco</div>
+            </div>
+          </div>
+          <div style={{display:"flex",justifyContent:"space-between",fontSize:8.5,fontStyle:"italic",marginTop:6}}>
+            <span>Impresso em {new Date().toLocaleString("pt-BR")}</span>
+            <span>Gerado pelo Controle Diário – Master EPI</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function DanfeModal({nf,onClose,fretes=[],navegarParaPedido}){
@@ -846,7 +1286,7 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
   };
 
   const handleXMLFiles=(files)=>{
-    let ok=0,notFound=0;
+    let ok=0,criadas=0,ultima=null;
     const promises=[...files].map(file=>new Promise(resolve=>{
       const reader=new FileReader();
       reader.onload=e=>{
@@ -854,7 +1294,18 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
         if(!xmlData){resolve();return;}
         setNfs(prev=>{
           const idx=prev.findIndex(n=>n.numero.trim()===xmlData.numero.trim());
-          if(idx===-1){notFound++;resolve();return prev;}
+          if(idx===-1){
+            // NF ainda não existia: cria direto do XML
+            criadas++;
+            const nova={id:Date.now()+Math.random(),numero:xmlData.numero,
+              emissao:xmlData.emissao,emitente:xmlData.emitente,
+              natureza:xmlData.natureza,valor:xmlData.valor,
+              pedido:xmlData.itens?.[0]?.pedido||"",obs:"",chegou:"",
+              dataCadastro:today(),xmlData};
+            ultima=nova;
+            resolve();
+            return [nova,...prev];
+          }
           ok++;
           const updated=[...prev];
           updated[idx]={...updated[idx],xmlData,
@@ -863,6 +1314,7 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
             natureza:xmlData.natureza||updated[idx].natureza,
             pedido:xmlData.itens?.[0]?.pedido||updated[idx].pedido,
           };
+          ultima=updated[idx];
           resolve();
           return updated;
         });
@@ -870,7 +1322,9 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
       reader.readAsText(file);
     }));
     Promise.all(promises).then(()=>{
-      setTimeout(()=>showToast(`✅ ${ok} XML(s) associado(s)${notFound>0?" · "+notFound+" não encontrado(s)":""}`),200);
+      setTimeout(()=>showToast(`✅ ${ok+criadas} XML(s) importado(s)${criadas>0?" · "+criadas+" NF(s) criada(s)":""}`),200);
+      // abre a DANFE da NF importada, igual à conversão em PDF
+      if(ultima)setDanfeNf(ultima);
     });
   };
 
@@ -906,7 +1360,7 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
 
   return(
     <div>
-      {danfeNf&&<DanfeModal nf={danfeNf} fretes={fretes} navegarParaPedido={navegarParaPedido} onClose={()=>setDanfeNf(null)}/>}
+      {danfeNf&&<DanfeOficial nf={danfeNf} fretes={fretes} navegarParaPedido={navegarParaPedido} onClose={()=>setDanfeNf(null)}/>}
       {freteModal&&(
         <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.88)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center",padding:"20px 10px"}} onClick={()=>setFreteModal(null)}>
           <div style={{background:"#141414",border:"1px solid #16a34a",borderRadius:12,padding:28,maxWidth:680,width:"100%",boxShadow:"0 8px 40px rgba(22,163,74,0.2)",maxHeight:"90vh",overflowY:"auto"}} onClick={e=>e.stopPropagation()}>
@@ -1903,7 +2357,7 @@ function CalendarioCompras({grupos, sheetsUrl}){
                         <span style={{color:"#4ade80",fontWeight:700,fontSize:13}}>{g.dataPedido}</span>
                         {g.numCotacao&&<span style={{background:"#1e1b4b",border:"1px solid #4f46e5",borderRadius:5,padding:"2px 8px",color:"#a5b4fc",fontSize:11}}>📋 {g.numCotacao}</span>}
                         {g.numeroPedido&&<span style={{color:"#94a3b8",fontSize:12}}>Ped: {g.numeroPedido}</span>}
-                        {g.nf&&<span style={{color:"#67e8f9",fontSize:12}}>NF: {g.nf}</span>}
+                        {nfsDoGrupo(g).length>0&&<span style={{color:"#67e8f9",fontSize:12}}>NF: {nfsDoGrupo(g).join(", ")}</span>}
                         {g.valor&&<span style={{color:"#34d399",fontWeight:600,fontSize:12}}>{g.valor}</span>}
                         <span style={{color:"#555",fontSize:11,marginLeft:"auto"}}>{g.fornecedor}</span>
                       </div>
@@ -1939,7 +2393,7 @@ function CalendarioCompras({grupos, sheetsUrl}){
                     <div style={{flex:1,display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
                       {g.numCotacao&&<span style={{background:"#1a1a2a",border:"1px solid #4f46e5",borderRadius:5,padding:"2px 8px",color:"#a5b4fc",fontSize:11}}>📋 {g.numCotacao}</span>}
                       {g.numeroPedido&&<span style={{color:"#94a3b8",fontSize:11}}>Ped: {g.numeroPedido}</span>}
-                      {g.nf&&<span style={{color:"#67e8f9",fontSize:11}}>NF: {g.nf}</span>}
+                      {nfsDoGrupo(g).length>0&&<span style={{color:"#67e8f9",fontSize:11}}>NF: {nfsDoGrupo(g).join(", ")}</span>}
                       {g.chegouDia&&<span style={{background:"#052e16",border:"1px solid #16a34a",borderRadius:5,padding:"2px 7px",color:"#4ade80",fontSize:10}}>✓ Chegou {g.chegouDia}</span>}
                       {g.valor&&<span style={{color:"#34d399",fontSize:11,fontWeight:600}}>{g.valor}</span>}
                     </div>
@@ -2106,17 +2560,34 @@ function iaNorm(s){
   return String(s||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"")
     .toUpperCase().replace(/(\d),(\d)/g,"$1$2").replace(/[^A-Z0-9]+/g," ").trim();
 }
+const iaTokensCache=new Map();
 function iaTokens(s){
-  const stop=new Set(["DE","DA","DO","DAS","DOS","E","EM","COM","SEM","TAM","UN","PC","PCT","CX"]);
-  return iaNorm(s).split(/\s+/).filter(t=>t&&!stop.has(t));
+  const chave=String(s||"");
+  let t=iaTokensCache.get(chave);
+  if(!t){
+    const stop=new Set(["DE","DA","DO","DAS","DOS","E","EM","COM","SEM","TAM","UN","PC","PCT","CX"]);
+    t=iaNorm(s).split(/\s+/).filter(x=>x&&!stop.has(x));
+    if(iaTokensCache.size>4000)iaTokensCache.clear();
+    iaTokensCache.set(chave,t);
+  }
+  return t;
 }
+const iaSimCache=new Map();
 function iaSimilaridade(a,b){
+  const chave=String(a||"")+"\u0001"+String(b||"");
+  let r=iaSimCache.get(chave);
+  if(r!==undefined)return r;
   const A=new Set(iaTokens(a)),B=new Set(iaTokens(b));
-  if(!A.size||!B.size)return 0;
-  let inter=0;A.forEach(t=>{if(B.has(t))inter++;});
-  const jac=inter/(A.size+B.size-inter);
-  const cont=inter/Math.min(A.size,B.size);
-  return Math.max(jac,cont*0.92);
+  if(!A.size||!B.size)r=0;
+  else{
+    let inter=0;A.forEach(t=>{if(B.has(t))inter++;});
+    const jac=inter/(A.size+B.size-inter);
+    const cont=inter/Math.min(A.size,B.size);
+    r=Math.max(jac,cont*0.92);
+  }
+  if(iaSimCache.size>20000)iaSimCache.clear();
+  iaSimCache.set(chave,r);
+  return r;
 }
 function iaEdicao(a,b){
   const m=a.length,n=b.length;if(Math.abs(m-n)>2)return 99;
@@ -2292,13 +2763,34 @@ function pontuarSugestaoNF(g,nf,grupos){
     else if(dias<0){score-=15;alerts.push("NF emitida antes da cotação");}
   }
 
+  if(typeof gruposDaNF==="function"){
+    const outras=gruposDaNF(nf.numero,grupos||[]).filter(o=>o._gid!==g._gid);
+    if(outras.length)alerts.push("NF já vinculada a outra cotação ("+outras.map(o=>o.fornecedor).join(", ")+") — vínculo compartilhado permitido");
+  }
   score=Math.max(0,Math.min(99,Math.round(score)));
   const saldo=(parcial&&valorCot!==null&&valorNF!==null)?Math.max(0,valorCot-valorNF):null;
   return {nf,score,reasons,alerts,parcial,cobertura,saldo};
 }
+const iaSugestaoCache=new Map();
 function sugerirNFsParaGrupo(g,nfs,grupos){
-  const vinculadas=new Set((grupos||[])
-    .filter(o=>o!==g&&o.nf).map(o=>String(o.nf).split("/")[0].trim()));
+  // cache: pontuar todas as NFs a cada render deixava a tela pesada
+  const ia=g.cotacaoIA||{};
+  const chaveCache=[g._gid||g.fornecedor,ia.lidoEm||"",ia.valorTotal||g.valor||"",
+    (typeof nfsDoGrupo==="function"?nfsDoGrupo(g):[]).join(","),
+    (g.nfSugestoesRecusadas||[]).join(","),
+    (nfs||[]).length,
+    (nfs||[]).reduce((a,n)=>a+(iaNum(n.valor)||0),0).toFixed(0),
+    (grupos||[]).length].join("|");
+  const emCache=iaSugestaoCache.get(chaveCache);
+  if(emCache)return emCache;
+  const resultado=sugerirNFsSemCache(g,nfs,grupos);
+  if(iaSugestaoCache.size>300)iaSugestaoCache.clear();
+  iaSugestaoCache.set(chaveCache,resultado);
+  return resultado;
+}
+function sugerirNFsSemCache(g,nfs,grupos){
+  const vinculadas=new Set((typeof nfsDoGrupo==="function"?nfsDoGrupo(g):[g.nf].filter(Boolean))
+    .map(n=>String(n).split("/")[0].trim()));
   const recusadas=new Set((g.nfSugestoesRecusadas||[]).map(x=>String(x).split("/")[0].trim()));
   return (nfs||[])
     .filter(nf=>nf.numero&&!vinculadas.has(String(nf.numero).split("/")[0].trim()))
@@ -2308,43 +2800,682 @@ function sugerirNFsParaGrupo(g,nfs,grupos){
 }
 // ===== IA: ASSOCIAÇÃO COTAÇÃO x NF (fim) =====
 
-// ---------- Vínculo da NF (com sugestões da aba NF-e) ----------
-function NfLinker({g, nfs, grupos, onSave, navegarParaNF}){
-  const [draft, setDraft] = useState(g.nf || "");
-  const [ed, setEd] = useState(false);
-  useEffect(() => { setDraft(g.nf || ""); }, [g.nf]);
-
-  const pend = (nfs || []).filter(n => !n.chegou);
-  const scorePorNumero = {};
-  sugerirNFsParaGrupo(g, nfs || [], grupos || []).forEach(s => { scorePorNumero[s.nf.numero] = s.score; });
-  const lista = [...pend].sort((a, b) => (scorePorNumero[b.numero] || 0) - (scorePorNumero[a.numero] || 0));
-  const nfVinc = g.nf ? (nfs || []).find(n => String(n.numero || "").trim() === g.nf.trim() || String(n.numero || "").split("/")[0].trim() === g.nf.split("/")[0].trim()) : null;
-  const listId = "nfs-" + String(g._gid).replace(/\./g, "_");
-
-  const salvar = (v) => { onSave(v.trim()); setEd(false); };
-
-  if(g.nf && !ed){
-    return (
-      <div style={{display:"flex",gap:4,alignItems:"center",flexWrap:"wrap"}}>
-        <button onClick={() => navegarParaNF(g.nf.trim())} title="Abrir esta NF na aba NF-e"
-          style={{background:nfVinc?"#0c2a3a":"#141414",border:`1px solid ${nfVinc?"#0891b2":"#334155"}`,borderRadius:6,padding:"4px 10px",color:nfVinc?"#67e8f9":"#94a3b8",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>
-          {nfVinc ? "📄" : "🔢"} {g.nf} {nfVinc && <span style={{fontSize:9,color:"#4ade80"}}>✓NF-e</span>} <span style={{fontSize:9,color:"#475569"}}>↗</span>
-        </button>
-        <button onClick={() => setEd(true)} title="Trocar NF" style={{background:"transparent",border:"1px solid #1a2a3a",borderRadius:5,padding:"2px 6px",color:"#64748b",fontSize:10,cursor:"pointer"}}>✏️</button>
-        <button onClick={() => salvar("")} title="Desvincular NF" style={{background:"transparent",border:"1px solid #3a1a1a",borderRadius:5,padding:"2px 6px",color:"#cc0000",fontSize:10,cursor:"pointer"}}>✕</button>
-      </div>
-    );
+// ---------- Vínculo manual da NF com prévia comparativa ----------
+// Uma cotação pode ter várias NFs (faturamento em partes) e uma NF pode
+// ser vinculada a várias cotações (faturamento junto). g.nf continua
+// sendo a primeira NF, para o resto do sistema seguir como estava.
+function nfsDoGrupo(g){
+  const lista=[(g&&g.nf)||"",...(Array.isArray(g&&g.nfsVinculadas)?g.nfsVinculadas:[])];
+  const vistos=new Set(),saida=[];
+  for(const n of lista){
+    const numero=String(n||"").trim();
+    if(!numero)continue;
+    const base=numero.split("/")[0].trim();
+    if(vistos.has(base))continue;
+    vistos.add(base);saida.push(numero);
   }
+  return saida;
+}
+function nfBase(numero){return String(numero||"").split("/")[0].trim();}
+function gruposDaNF(numero,grupos){
+  const base=nfBase(numero);
+  return (grupos||[]).filter(o=>nfsDoGrupo(o).some(n=>nfBase(n)===base));
+}
+function NfLinker({g, nfs, grupos, onSave, navegarParaNF}){
+  const vinculadas=nfsDoGrupo(g);
+  const [aberto,setAberto]=useState(false);
+  const [busca,setBusca]=useState("");
+  const [selecionada,setSelecionada]=useState(null);
+  const [manual,setManual]=useState("");
+  const [zoomCot,setZoomCot]=useState(false);
+  const [escalaZoom,setEscalaZoom]=useState(160);
+  const [zoomStep,setZoomStep]=useState(0);
+  const idCot=cotacaoId(g);
+  let srcZoom=PREVIEW_CACHE[g._gid]||"";
+  if(!srcZoom&&idCot)srcZoom=zoomStep===0
+    ? "https://drive.google.com/thumbnail?id="+idCot+"&sz=w2400"
+    : "https://lh3.googleusercontent.com/d/"+idCot+"=w2400";
+  if(!srcZoom&&/\.(png|jpe?g|webp|gif)(\?|$)/i.test(cotacaoLink(g)))srcZoom=cotacaoLink(g);
+
+  const acharNF=(numero)=>(nfs||[]).find(n=>nfBase(n.numero)===nfBase(numero))||null;
+  const sugestoes=sugerirNFsParaGrupo(g,nfs||[],grupos||[]);
+  const scorePorNumero={};
+  sugestoes.forEach(s=>{scorePorNumero[s.nf.numero]=s;});
+  const termo=busca.trim().toLowerCase();
+  const lista=(nfs||[])
+    .filter(n=>!vinculadas.some(v=>nfBase(v)===nfBase(n.numero)))
+    .filter(n=>!termo||String(n.numero).toLowerCase().includes(termo)||String(n.emitente||"").toLowerCase().includes(termo))
+    .sort((a,b)=>((scorePorNumero[b.numero]||{}).score||0)-((scorePorNumero[a.numero]||{}).score||0))
+    .slice(0,80);
+  const nfSel=selecionada?acharNF(selecionada):null;
+  const compSel=nfSel?(scorePorNumero[nfSel.numero]||pontuarSugestaoNF(g,nfSel,grupos||[])):null;
+  const outrasCotacoes=nfSel?gruposDaNF(nfSel.numero,grupos).filter(o=>o._gid!==g._gid):[];
+  const ia=g.cotacaoIA||{};
+  const itensCot=iaItensCotacao(g);
+  const itensNF=nfSel?iaItensNF(nfSel):[];
+
+  const vincular=(numero)=>{
+    const n=String(numero||"").trim();
+    if(!n)return;
+    if(vinculadas.some(v=>nfBase(v)===nfBase(n)))return;
+    onSave([...vinculadas,n]);
+    setAberto(false);setSelecionada(null);setBusca("");setManual("");
+  };
+  const remover=(numero)=>onSave(vinculadas.filter(v=>nfBase(v)!==nfBase(numero)));
+
+  const linhaItem=(it,i)=>(
+    <div key={i} style={{display:"flex",justifyContent:"space-between",gap:8,padding:"5px 0",borderBottom:"1px solid #1e293b",fontSize:12}}>
+      <span style={{color:"#e2e8f0"}}>{it.qtd!=null?it.qtd+"× ":""}{it.descricao}</span>
+      <span style={{color:"#94a3b8",whiteSpace:"nowrap"}}>{it.precoUnit!=null?fmtVal(String(it.precoUnit)):""}{it.total!=null?" · "+fmtVal(String(it.total)):""}</span>
+    </div>
+  );
+
   return (
-    <div style={{display:"flex",gap:4,alignItems:"center"}}>
-      <input list={listId} autoFocus={ed} value={draft} onChange={e => setDraft(e.target.value)}
-        placeholder="Nº da NF..."
-        onKeyDown={e => { if(e.key === "Enter") salvar(draft); if(e.key === "Escape"){ setDraft(g.nf || ""); setEd(false); } }}
-        style={{background:"#0a0a0a",border:"1px solid #0891b2",borderRadius:5,padding:"5px 8px",color:"#67e8f9",fontSize:12,width:130}}/>
-      <datalist id={listId}>
-        {lista.map(n => <option key={n.id || n.numero} value={n.numero}>{`${n.emitente || ""} · ${n.valor || ""}${scorePorNumero[n.numero] ? " · " + scorePorNumero[n.numero] + "%" : ""}`}</option>)}
-      </datalist>
-      <button onClick={() => salvar(draft)} style={{background:"#164e63",border:"1px solid #0891b2",borderRadius:5,padding:"5px 9px",color:"#a5f3fd",fontSize:11,fontWeight:700,cursor:"pointer"}}>🔗 Vincular</button>
+    <div style={{display:"flex",gap:4,alignItems:"center",flexWrap:"wrap"}}>
+      {vinculadas.map(numero=>{
+        const nf=acharNF(numero);
+        return (
+          <span key={numero} style={{display:"inline-flex",gap:2,alignItems:"center"}}>
+            <button onClick={()=>navegarParaNF(numero)} title="Abrir esta NF na aba NF-e"
+              style={{background:nf?"#0c2a3a":"#141414",border:"1px solid "+(nf?"#0891b2":"#334155"),borderRadius:6,padding:"4px 10px",color:nf?"#67e8f9":"#94a3b8",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>
+              {nf?"📄":"🔢"} {numero} {nf&&<span style={{fontSize:9,color:"#4ade80"}}>✓NF-e</span>} <span style={{fontSize:9,color:"#475569"}}>↗</span>
+            </button>
+            <button onClick={()=>remover(numero)} title="Desvincular esta NF"
+              style={{background:"transparent",border:"1px solid #3a1a1a",borderRadius:5,padding:"2px 6px",color:"#cc0000",fontSize:10,cursor:"pointer"}}>✕</button>
+          </span>
+        );
+      })}
+      <button onClick={()=>setAberto(true)} title="Escolher NF vendo a prévia da cotação e da NF lado a lado"
+        style={{background:"#164e63",border:"1px solid #0891b2",borderRadius:6,padding:"5px 10px",color:"#a5f3fd",fontSize:11,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>
+        {vinculadas.length?"➕ Outra NF":"🔗 Vincular NF"}
+      </button>
+
+      {aberto&&(
+        <div onMouseDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}
+          style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.88)",zIndex:1200,overflowY:"auto",padding:"16px 10px"}}>
+          <div style={{maxWidth:1180,margin:"0 auto",background:"#111827",border:"1px solid #334155",borderRadius:12,padding:16}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:12}}>
+              <div style={{color:"#fff",fontWeight:900,fontSize:16}}>🔗 Vincular NF — confira antes de confirmar</div>
+              <button onClick={()=>setAberto(false)} style={{background:"#333",color:"#fff",border:"none",padding:"8px 16px",borderRadius:6,cursor:"pointer",fontWeight:700}}>✕ Fechar</button>
+            </div>
+
+            <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(320px,1fr))",gap:14}}>
+              <div style={{background:"#0a0a0a",border:"1px solid #1e293b",borderRadius:10,padding:12}}>
+                <div style={{color:"#f87171",fontWeight:800,fontSize:11,textTransform:"uppercase",letterSpacing:0.5}}>Orçamento / cotação</div>
+                <div style={{color:"#fff",fontWeight:800,fontSize:15,margin:"4px 0"}}>{g.fornecedor}{g.numCotacao?" · nº "+g.numCotacao:""}</div>
+                <div style={{color:"#94a3b8",fontSize:12,marginBottom:8}}>
+                  {g.valor?"Valor: "+g.valor:""}{ia.valorTotal!=null?" · lido pela IA: "+fmtVal(String(ia.valorTotal)):""}
+                  {(ia.prazoDias||[]).length?" · prazo "+ia.prazoDias.join("/")+" dias":""}
+                </div>
+                <CotacaoImagem g={g} maxHeight={380} onZoom={()=>{setEscalaZoom(160);setZoomCot(true);}}/>
+                <button onClick={()=>{setEscalaZoom(160);setZoomCot(true);}}
+                  style={{marginTop:8,background:"#1e293b",border:"1px solid #475569",borderRadius:8,padding:"8px 14px",color:"#e2e8f0",fontWeight:700,fontSize:12,cursor:"pointer"}}>
+                  🔍 Ampliar orçamento (zoom)
+                </button>
+                {itensCot.length>0&&<div style={{marginTop:10}}>{itensCot.map(linhaItem)}</div>}
+                {itensCot.length===0&&<div style={{color:"#fbbf24",fontSize:12,marginTop:10}}>⚠️ Cotação ainda não lida pela IA — confira pela imagem.</div>}
+                {vinculadas.length>0&&<div style={{color:"#67e8f9",fontSize:12,marginTop:10}}>Já vinculada(s): {vinculadas.join(", ")}</div>}
+              </div>
+
+              <div style={{background:"#0a0a0a",border:"1px solid #1e293b",borderRadius:10,padding:12}}>
+                <div style={{color:"#67e8f9",fontWeight:800,fontSize:11,textTransform:"uppercase",letterSpacing:0.5}}>NF que faturou</div>
+                <input value={busca} onChange={e=>setBusca(e.target.value)} placeholder="Buscar NF por número ou emitente..."
+                  style={{width:"100%",boxSizing:"border-box",background:"#111827",border:"1px solid #334155",borderRadius:8,padding:"9px 12px",color:"#e2e8f0",fontSize:13,margin:"8px 0"}}/>
+                <div style={{maxHeight:230,overflowY:"auto",border:"1px solid #1e293b",borderRadius:8}}>
+                  {lista.length===0&&<div style={{color:"#64748b",fontSize:12,padding:12}}>Nenhuma NF encontrada.</div>}
+                  {lista.map(n=>{
+                    const s=scorePorNumero[n.numero];
+                    const compartilhada=gruposDaNF(n.numero,grupos).filter(o=>o._gid!==g._gid).length;
+                    const ativa=nfSel&&nfBase(nfSel.numero)===nfBase(n.numero);
+                    return (
+                      <button key={n.id||n.numero} onClick={()=>setSelecionada(n.numero)}
+                        style={{display:"block",width:"100%",textAlign:"left",background:ativa?"#164e63":"transparent",border:"none",borderBottom:"1px solid #1e293b",padding:"9px 12px",cursor:"pointer"}}>
+                        <div style={{color:"#fff",fontWeight:800,fontSize:13}}>
+                          {n.numero}
+                          {s&&s.score>=45&&<span style={{color:"#4ade80",fontSize:11}}> · {s.score}% de chance</span>}
+                          {compartilhada>0&&<span style={{color:"#fbbf24",fontSize:11}}> · já em {compartilhada} cotação(ões)</span>}
+                        </div>
+                        <div style={{color:"#94a3b8",fontSize:11}}>{n.emitente||""} · {n.valor||""}{n.emissao?" · "+n.emissao:""}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {nfSel?(
+                  <div style={{marginTop:12}}>
+                    <div style={{color:"#fff",fontWeight:800,fontSize:15}}>NF {nfSel.numero} · {nfSel.emitente||""}</div>
+                    <div style={{color:"#94a3b8",fontSize:12}}>
+                      Emitida {nfSel.emissao||"—"}{nfSel.valor?" · "+nfSel.valor:""}
+                      {compSel?" · "+compSel.score+"% de chance de ser desta cotação":""}
+                    </div>
+                    {outrasCotacoes.length>0&&(
+                      <div style={{color:"#fbbf24",fontSize:12,marginTop:6}}>
+                        ⚠️ Esta NF já está vinculada a: {outrasCotacoes.map(o=>o.fornecedor+(o.numCotacao?" nº "+o.numCotacao:"")).join(", ")}.
+                        Vincular aqui também é permitido (uma NF para duas cotações).
+                      </div>
+                    )}
+                    {itensNF.length>0?<div style={{marginTop:8}}>{itensNF.map(linhaItem)}</div>
+                      :<div style={{color:"#fbbf24",fontSize:12,marginTop:8}}>⚠️ NF sem XML importado: sem itens para conferir. Importe o XML na aba NF-e para ver os itens aqui.</div>}
+                    {compSel&&compSel.reasons.length>0&&(
+                      <div style={{color:"#86efac",fontSize:12,marginTop:8}}>{compSel.reasons.map((r,i)=><div key={i}>✓ {r}</div>)}</div>
+                    )}
+                    {compSel&&compSel.alerts.length>0&&(
+                      <div style={{color:"#fbbf24",fontSize:12,marginTop:4}}>{compSel.alerts.map((r,i)=><div key={i}>⚠ {r}</div>)}</div>
+                    )}
+                    {nfSel.xmlData&&nfSel.xmlData.infCpl&&(
+                      <div style={{color:"#64748b",fontSize:11,marginTop:8,wordBreak:"break-word"}}>{nfSel.xmlData.infCpl}</div>
+                    )}
+                    <button onClick={()=>vincular(nfSel.numero)}
+                      style={{marginTop:14,background:"#16a34a",border:"none",borderRadius:8,padding:"11px 20px",color:"#fff",fontWeight:900,fontSize:14,cursor:"pointer",width:"100%"}}>
+                      ✅ É a mesma — vincular NF {nfSel.numero}
+                    </button>
+                  </div>
+                ):(
+                  <div style={{color:"#64748b",fontSize:12,marginTop:12}}>Clique numa NF da lista para ver a prévia dela aqui e comparar com o orçamento ao lado, antes de vincular.</div>
+                )}
+
+                <div style={{display:"flex",gap:6,marginTop:14}}>
+                  <input value={manual} onChange={e=>setManual(e.target.value)} placeholder="Ou digite o nº da NF..."
+                    onKeyDown={e=>{if(e.key==="Enter")vincular(manual);}}
+                    style={{flex:1,background:"#111827",border:"1px solid #334155",borderRadius:8,padding:"9px 12px",color:"#e2e8f0",fontSize:13}}/>
+                  <button onClick={()=>vincular(manual)} style={{background:"#164e63",border:"1px solid #0891b2",borderRadius:8,padding:"9px 14px",color:"#a5f3fd",fontWeight:700,cursor:"pointer"}}>Vincular</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          {zoomCot&&(
+            <div onMouseDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}
+              style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.96)",zIndex:1300,display:"flex",flexDirection:"column"}}>
+              <div style={{display:"flex",gap:8,alignItems:"center",justifyContent:"center",padding:12,flexWrap:"wrap"}}>
+                <button onClick={()=>setEscalaZoom(e=>Math.max(60,e-40))} style={{background:"#1e293b",color:"#fff",border:"1px solid #475569",borderRadius:8,padding:"9px 18px",fontWeight:900,fontSize:16,cursor:"pointer"}}>−</button>
+                <span style={{color:"#e2e8f0",fontWeight:800,minWidth:64,textAlign:"center"}}>{escalaZoom}%</span>
+                <button onClick={()=>setEscalaZoom(e=>Math.min(400,e+40))} style={{background:"#1e293b",color:"#fff",border:"1px solid #475569",borderRadius:8,padding:"9px 18px",fontWeight:900,fontSize:16,cursor:"pointer"}}>+</button>
+                <button onClick={()=>setEscalaZoom(100)} style={{background:"#1e293b",color:"#e2e8f0",border:"1px solid #475569",borderRadius:8,padding:"9px 14px",fontWeight:700,cursor:"pointer"}}>Ajustar à tela</button>
+                <button onClick={()=>setZoomCot(false)} style={{background:"#cc0000",color:"#fff",border:"none",borderRadius:8,padding:"9px 18px",fontWeight:900,cursor:"pointer"}}>✕ Fechar zoom</button>
+              </div>
+              <div style={{flex:1,overflow:"auto",padding:"0 12px 16px"}}>
+                {srcZoom
+                  ? <img src={srcZoom} alt="Orçamento ampliado" onError={()=>setZoomStep(1)}
+                      style={{width:escalaZoom+"%",maxWidth:"none",display:"block",margin:"0 auto",background:"#fff",borderRadius:8}}/>
+                  : <div style={{color:"#94a3b8",textAlign:"center",padding:30}}>Sem imagem para ampliar.</div>}
+              </div>
+              <div style={{color:"#64748b",fontSize:11,textAlign:"center",paddingBottom:10}}>Use + / − e role a tela para ver cada parte do orçamento.</div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- Controle de pedidos por item e período ----------
+// Usa os itens que a IA já leu das cotações (+ itens do XML das NFs
+// vinculadas). Não cria dado novo: é só uma visão agrupada do que já existe.
+function RelatorioItens({grupos, nfs, onClose}){
+  const hoje=new Date();
+  const iso=(d)=>d.toISOString().slice(0,10);
+  const [preset,setPreset]=useState("90d");
+  const [de,setDe]=useState(iso(new Date(hoje.getTime()-90*86400000)));
+  const [ate,setAte]=useState(iso(hoje));
+  const [base,setBase]=useState("pedido");
+  const [busca,setBusca]=useState("");
+  const [status,setStatus]=useState("todos");
+  const [fonte,setFonte]=useState("juntas");
+  const [aberto,setAberto]=useState(null);
+
+  const aplicarPreset=(p)=>{
+    setPreset(p);
+    const fim=new Date();let ini=new Date();
+    if(p==="mes")ini=new Date(fim.getFullYear(),fim.getMonth(),1);
+    else if(p==="mesPassado"){ini=new Date(fim.getFullYear(),fim.getMonth()-1,1);fim.setDate(0);}
+    else if(p==="30d")ini=new Date(fim.getTime()-30*86400000);
+    else if(p==="90d")ini=new Date(fim.getTime()-90*86400000);
+    else if(p==="ano")ini=new Date(fim.getFullYear(),0,1);
+    else if(p==="tudo")ini=new Date(2000,0,1);
+    if(p!=="custom"){setDe(iso(ini));setAte(iso(fim));}
+  };
+  const statusGrupo=(g)=>{
+    if(g.chegouDia)return "recebido";
+    if(nfsDoGrupo(g).length)return "faturado";
+    if(g.dataAprovacao||g.numeroPedido||g.faturouDia)return "aprovado";
+    return "pendente";
+  };
+  const dataGrupo=(g)=>{
+    if(base==="aprovacao")return iaData(g.dataAprovacao)||iaData(g.dataPedido);
+    if(base==="faturamento"){
+      const nf=(nfs||[]).find(n=>nfsDoGrupo(g).some(v=>nfBase(v)===nfBase(n.numero)));
+      return iaData(g.faturouDia)||iaData(nf&&nf.emissao);
+    }
+    if(base==="chegada")return iaData(g.chegouDia);
+    return iaData(g.dataPedido)||iaData(g.dataSolicitacao)||iaData(g.dataCadastro);
+  };
+  const deMs=de?new Date(de+"T00:00:00").getTime():0;
+  const ateMs=ate?new Date(ate+"T23:59:59").getTime():Infinity;
+  const termo=busca.trim().toLowerCase();
+
+  // ocorrências + agrupamento só recalculam quando filtro/dados mudam
+  const clusters=useMemo(()=>{
+  const ocorrencias=[];
+  for(const g of (fonte==="nfs"?[]:grupos||[])){
+    const st=statusGrupo(g);
+    if(status!=="todos"&&st!==status)continue;
+    const data=dataGrupo(g);
+    if(!data||data<deMs||data>ateMs)continue;
+    const itens=iaItensCotacao(g);
+    const nfsVinc=(nfs||[]).filter(n=>nfsDoGrupo(g).some(v=>nfBase(v)===nfBase(n.numero)));
+    for(const it of itens){
+      if(termo&&!it.descricao.toLowerCase().includes(termo)&&!String(g.fornecedor||"").toLowerCase().includes(termo))continue;
+      let qtdFat=0;
+      for(const nf of (fonte==="juntas"?[]:nfsVinc)){
+        for(const inf of iaItensNF(nf)){
+          if(iaSimilaridade(it.descricao,inf.descricao)>=0.6)qtdFat+=(inf.qtd||0);
+        }
+      }
+      ocorrencias.push({
+        descricao:it.descricao,codigo:it.codigo,qtd:it.qtd,preco:it.precoUnit,
+        total:it.total!=null?it.total:(it.qtd&&it.precoUnit?it.qtd*it.precoUnit:null),
+        qtdFat,valorFat:0,origem:"cotação",data,fornecedor:g.fornecedor,numCotacao:g.numCotacao,
+        nfs:nfsDoGrupo(g),status:st,
+        qualidade:(g.cotacaoIA&&g.cotacaoIA.qualidadeLeitura||{}).score
+      });
+    }
+  }
+  if(fonte!=="cotacoes"){
+    for(const nf of nfs||[]){
+      const itensNF=iaItensNF(nf);
+      if(!itensNF.length)continue;
+      const st=nf.chegou?"recebido":"faturado";
+      if(status!=="todos"&&st!==status)continue;
+      const data=base==="chegada"?(iaData(nf.chegou)||iaData(nf.emissao)):iaData(nf.emissao);
+      if(!data||data<deMs||data>ateMs)continue;
+      for(const it of itensNF){
+        if(termo&&!it.descricao.toLowerCase().includes(termo)&&!String(nf.emitente||"").toLowerCase().includes(termo))continue;
+        ocorrencias.push({
+          descricao:it.descricao,codigo:it.codigo,qtd:0,preco:it.precoUnit,
+          total:0,qtdFat:it.qtd||0,
+          valorFat:it.total!=null?it.total:(it.qtd&&it.precoUnit?it.qtd*it.precoUnit:0),
+          origem:"NF",data,fornecedor:nf.emitente||"",numCotacao:"",
+          nfs:[nf.numero],status:st,qualidade:100
+        });
+      }
+    }
+  }
+  // agrupa descrições parecidas (mesmo item escrito de jeitos diferentes)
+  const clusters=[];
+  for(const oc of ocorrencias){
+    let c=clusters.find(c=>
+      (oc.codigo&&c.codigos.has(oc.codigo))||
+      iaSimilaridade(c.descricao,oc.descricao)>=0.82);
+    if(!c){
+      c={descricao:oc.descricao,codigos:new Set(),ocorrencias:[],pedidos:new Set(),
+         qtd:0,qtdFat:0,valor:0,valorFat:0,precos:[],fornecedores:new Set(),ultima:0};
+      clusters.push(c);
+    }
+    if(oc.codigo)c.codigos.add(oc.codigo);
+    if(oc.descricao.length>c.descricao.length)c.descricao=oc.descricao;
+    c.ocorrencias.push(oc);
+    c.pedidos.add(oc.fornecedor+"|"+(oc.numCotacao||"")+"|"+oc.data);
+    c.qtd+=(oc.qtd||0);c.qtdFat+=(oc.qtdFat||0);c.valor+=(oc.total||0);c.valorFat+=(oc.valorFat||0);
+    if(oc.preco)c.precos.push({preco:oc.preco,qtd:oc.qtd||1});
+    c.fornecedores.add(oc.fornecedor);
+    if(oc.data>c.ultima)c.ultima=oc.data;
+  }
+  clusters.sort((a,b)=>(b.valor+b.valorFat)-(a.valor+a.valorFat));
+  return clusters;
+  },[grupos,nfs,fonte,status,base,de,ate,termo]);
+  const totValor=clusters.reduce((a,c)=>a+c.valor,0);
+  const totQtd=clusters.reduce((a,c)=>a+c.qtd,0);
+  const precoMedio=(c)=>{
+    const somaQ=c.precos.reduce((a,p)=>a+p.qtd,0);
+    return somaQ?c.precos.reduce((a,p)=>a+p.preco*p.qtd,0)/somaQ:null;
+  };
+  const fmtData=(ms)=>ms?new Date(ms).toLocaleDateString("pt-BR"):"—";
+  const exportarCSV=()=>{
+    const linhas=[["Item","Pedidos","Qtd cotada","Qtd faturada","Valor cotado","Valor faturado","Preco medio","Menor preco","Maior preco","Ultima data","Fornecedores"]];
+    for(const c of clusters){
+      const ps=c.precos.map(p=>p.preco);
+      linhas.push([c.descricao,c.pedidos.size,c.qtd,c.qtdFat,c.valor.toFixed(2),c.valorFat.toFixed(2),
+        precoMedio(c)!=null?precoMedio(c).toFixed(2):"",
+        ps.length?Math.min(...ps).toFixed(2):"",ps.length?Math.max(...ps).toFixed(2):"",
+        fmtData(c.ultima),[...c.fornecedores].join(" / ")]);
+    }
+    const csv=linhas.map(l=>l.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(";")).join("\n");
+    const blob=new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8"});
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(blob);
+    a.download="itens-por-periodo.csv";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  const selStyle={background:"#111827",border:"1px solid #334155",borderRadius:8,padding:"8px 10px",color:"#e2e8f0",fontSize:12};
+  const th={textAlign:"left",padding:"8px 10px",borderBottom:"1px solid #334155",color:"#94a3b8",fontSize:11,textTransform:"uppercase",whiteSpace:"nowrap"};
+  const td={padding:"8px 10px",borderBottom:"1px solid #1e293b",fontSize:12,color:"#e2e8f0",whiteSpace:"nowrap"};
+
+  return (
+    <div onMouseDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}
+      style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.92)",zIndex:1200,overflowY:"auto",padding:"16px 10px"}}>
+      <div style={{maxWidth:1240,margin:"0 auto",background:"#111827",border:"1px solid #334155",borderRadius:12,padding:16}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:12}}>
+          <div style={{color:"#fff",fontWeight:900,fontSize:17}}>📦 Pedidos por item e período</div>
+          <div style={{display:"flex",gap:8}}>
+            <button onClick={exportarCSV} style={{background:"#14532d",color:"#bbf7d0",border:"1px solid #16a34a",borderRadius:8,padding:"8px 16px",cursor:"pointer",fontWeight:800}}>⬇ Exportar CSV</button>
+            <button onClick={onClose} style={{background:"#333",color:"#fff",border:"none",padding:"8px 16px",borderRadius:8,cursor:"pointer",fontWeight:700}}>✕ Fechar</button>
+          </div>
+        </div>
+
+        <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:12}}>
+          <select value={preset} onChange={e=>aplicarPreset(e.target.value)} style={selStyle}>
+            <option value="mes">Este mês</option>
+            <option value="mesPassado">Mês passado</option>
+            <option value="30d">Últimos 30 dias</option>
+            <option value="90d">Últimos 90 dias</option>
+            <option value="ano">Este ano</option>
+            <option value="tudo">Tudo</option>
+            <option value="custom">Personalizado</option>
+          </select>
+          <input type="date" value={de} onChange={e=>{setDe(e.target.value);setPreset("custom");}} style={selStyle}/>
+          <span style={{color:"#64748b"}}>até</span>
+          <input type="date" value={ate} onChange={e=>{setAte(e.target.value);setPreset("custom");}} style={selStyle}/>
+          <select value={base} onChange={e=>setBase(e.target.value)} style={selStyle} title="Qual data conta para o período">
+            <option value="pedido">Data do pedido</option>
+            <option value="aprovacao">Data da aprovação</option>
+            <option value="faturamento">Data do faturamento</option>
+            <option value="chegada">Data da chegada</option>
+          </select>
+          <select value={fonte} onChange={e=>setFonte(e.target.value)} style={selStyle} title="De onde vêm os itens">
+            <option value="juntas">Cotações + NFs</option>
+            <option value="cotacoes">Só cotações</option>
+            <option value="nfs">Só NFs (XML)</option>
+          </select>
+          <select value={status} onChange={e=>setStatus(e.target.value)} style={selStyle}>
+            <option value="todos">Todos os status</option>
+            <option value="pendente">Pendente de aprovação</option>
+            <option value="aprovado">Aprovado sem NF</option>
+            <option value="faturado">Faturado</option>
+            <option value="recebido">Recebido</option>
+          </select>
+          <input value={busca} onChange={e=>setBusca(e.target.value)} placeholder="🔍 Buscar item ou fornecedor..."
+            style={{...selStyle,flex:1,minWidth:200}}/>
+        </div>
+
+        <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:12}}>
+          {[[clusters.length+" item(ns) distinto(s)"],[totQtd.toLocaleString("pt-BR")+" unidade(s) cotada(s)"],
+            [fmtVal(String(totValor))+" em cotações"]].map(([t],i)=>(
+            <span key={i} style={{background:"#0a0a0a",border:"1px solid #1e293b",borderRadius:8,padding:"8px 14px",color:"#e2e8f0",fontWeight:800,fontSize:13}}>{t}</span>
+          ))}
+        </div>
+
+        {clusters.length===0?(
+          <div style={{color:"#94a3b8",fontSize:13,padding:"24px 0",textAlign:"center"}}>
+            Nenhum item nesse período. Se as cotações ainda não foram lidas, use o botão
+            <strong style={{color:"#c7d2fe"}}> 🤖 Ler todas com IA </strong> na tela de pedidos.
+          </div>
+        ):(
+          <div style={{overflowX:"auto"}}>
+            <table style={{width:"100%",borderCollapse:"collapse"}}>
+              <thead><tr>
+                <th style={th}>Item</th><th style={th}>Pedidos</th><th style={th}>Qtd cotada</th>
+                <th style={th}>Qtd faturada</th><th style={th}>Valor cotado</th><th style={th}>Valor faturado</th><th style={th}>Preço médio</th>
+                <th style={th}>Menor – maior</th><th style={th}>Última</th><th style={th}>Fornecedores</th>
+              </tr></thead>
+              <tbody>
+                {clusters.slice(0,200).map((c,i)=>{
+                  const ps=c.precos.map(p=>p.preco);
+                  const abertoAqui=aberto===i;
+                  return (
+                    <React.Fragment key={i}>
+                      <tr onClick={()=>setAberto(abertoAqui?null:i)} style={{cursor:"pointer",background:abertoAqui?"#1e293b":"transparent"}}>
+                        <td style={{...td,whiteSpace:"normal",minWidth:240,fontWeight:700}}>{abertoAqui?"▾ ":"▸ "}{c.descricao}</td>
+                        <td style={td}>{c.pedidos.size}</td>
+                        <td style={td}>{c.qtd.toLocaleString("pt-BR")}</td>
+                        <td style={{...td,color:c.qtdFat>=c.qtd&&c.qtd>0?"#4ade80":"#fbbf24"}}>{c.qtdFat.toLocaleString("pt-BR")}</td>
+                        <td style={{...td,color:"#34d399",fontWeight:700}}>{fmtVal(String(c.valor))}</td>
+                        <td style={{...td,color:"#67e8f9",fontWeight:700}}>{fmtVal(String(c.valorFat))}</td>
+                        <td style={td}>{precoMedio(c)!=null?fmtVal(String(precoMedio(c))):"—"}</td>
+                        <td style={td}>{ps.length?fmtVal(String(Math.min(...ps)))+" – "+fmtVal(String(Math.max(...ps))):"—"}</td>
+                        <td style={td}>{fmtData(c.ultima)}</td>
+                        <td style={{...td,whiteSpace:"normal",color:"#94a3b8"}}>{[...c.fornecedores].join(", ")}</td>
+                      </tr>
+                      {abertoAqui&&c.ocorrencias.sort((a,b)=>b.data-a.data).map((oc,j)=>(
+                        <tr key={j} style={{background:"#0a0a0a"}}>
+                          <td style={{...td,whiteSpace:"normal",color:"#94a3b8",paddingLeft:28}}>{fmtData(oc.data)} · {oc.origem==="NF"?"📄 NF":"📋 cotação"} · {oc.fornecedor}{oc.numCotacao?" · cotação "+oc.numCotacao:""}</td>
+                          <td style={td} colSpan={2}>{oc.qtd!=null?oc.qtd.toLocaleString("pt-BR")+" un":""}</td>
+                          <td style={td}>{oc.qtdFat?oc.qtdFat.toLocaleString("pt-BR")+" un":"—"}</td>
+                          <td style={td}>{oc.total?fmtVal(String(oc.total)):"—"}</td>
+                          <td style={td}>{oc.valorFat?fmtVal(String(oc.valorFat)):"—"}</td>
+                          <td style={td}>{oc.preco!=null?fmtVal(String(oc.preco)):"—"}</td>
+                          <td style={{...td,color:"#67e8f9"}} colSpan={2}>{oc.nfs.length?"NF "+oc.nfs.join(", "):"sem NF"}</td>
+                          <td style={{...td,color:"#94a3b8"}}>{oc.status}{oc.qualidade!=null&&oc.qualidade<80?" · leitura "+oc.qualidade+"% ⚠":""}</td>
+                        </tr>
+                      ))}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div style={{color:"#64748b",fontSize:11,marginTop:12}}>
+          Itens com descrição parecida são agrupados juntos. Leitura com qualidade baixa pode
+          separar um item em dois ou embaralhar quantidade/preço — confira pelo aviso ⚠.
+          Qtd faturada vem dos itens do XML das NFs vinculadas.
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- Espaço do fornecedor ----------
+// Lista os fornecedores (cotações + emitentes das NFs + cadastrados) e,
+// ao entrar num deles, mostra o que mais se pede nele: itens das cotações
+// lidas pela IA e dos XMLs das NFs, pedidos recentes e lista para pedir.
+function EspacoFornecedores({grupos, nfs, extras, onClose}){
+  const [busca,setBusca]=useState("");
+  const [sel,setSel]=useState(null);
+  const [marcados,setMarcados]=useState({});
+  const [copiado,setCopiado]=useState(false);
+
+  const mesmoFornecedor=(a,b)=>{
+    if(!a||!b)return false;
+    if(iaSimilaridade(a,b)>=0.45)return true;
+    const ta=iaTokens(a)[0],tb=iaTokens(b)[0];
+    return !!ta&&ta===tb&&ta.length>=4;
+  };
+  // monta a lista de fornecedores juntando nomes parecidos (com cache)
+  const fornecedores=useMemo(()=>{
+  const fornecedores=[];
+  const garantir=(nome)=>{
+    const limpo=String(nome||"").trim();
+    if(!limpo)return null;
+    let f=fornecedores.find(x=>mesmoFornecedor(x.nome,limpo));
+    if(!f){
+      f={nome:limpo,pedidos:[],nfs:[],valorCot:0,valorFat:0,ultima:0,pendentes:0,contato:null};
+      fornecedores.push(f);
+    }
+    if(limpo.length<f.nome.length&&limpo.length>=4)f.nome=limpo;
+    return f;
+  };
+  for(const g of grupos||[]){
+    const f=garantir(g.fornecedor);if(!f)continue;
+    f.pedidos.push(g);
+    f.valorCot+=((iaNum(g.cotacaoIA&&g.cotacaoIA.valorTotal)??iaNum(g.valor))||0);
+    const d=iaData(g.dataPedido)||iaData(g.dataAprovacao);
+    if(d>f.ultima)f.ultima=d;
+    if(!nfsDoGrupo(g).length&&!g.chegouDia&&(g.dataAprovacao||g.numeroPedido))f.pendentes++;
+  }
+  for(const nf of nfs||[]){
+    const f=garantir(nf.emitente);if(!f)continue;
+    f.nfs.push(nf);
+    f.valorFat+=(iaNum(nf.valor)||0);
+    const d=iaData(nf.emissao);
+    if(d>f.ultima)f.ultima=d;
+  }
+  for(const e of extras||[]){
+    const f=garantir(e&&e.empresa);if(!f)continue;
+    f.contato=e;
+  }
+  fornecedores.sort((a,b)=>(b.valorFat+b.valorCot)-(a.valorFat+a.valorCot));
+  return fornecedores;
+  },[grupos,nfs,extras]);
+  const termo=busca.trim().toLowerCase();
+  const lista=fornecedores.filter(f=>!termo||f.nome.toLowerCase().includes(termo));
+  const atual=sel?fornecedores.find(f=>f.nome===sel):null;
+
+  const fmtData=(ms)=>ms?new Date(ms).toLocaleDateString("pt-BR"):"—";
+  const selStyle={background:"#111827",border:"1px solid #334155",borderRadius:8,padding:"8px 10px",color:"#e2e8f0",fontSize:12};
+  const th={textAlign:"left",padding:"8px 10px",borderBottom:"1px solid #334155",color:"#94a3b8",fontSize:11,textTransform:"uppercase",whiteSpace:"nowrap"};
+  const td={padding:"8px 10px",borderBottom:"1px solid #1e293b",fontSize:12,color:"#e2e8f0",whiteSpace:"nowrap"};
+
+  // itens mais pedidos do fornecedor selecionado (cotação + NF)
+  const topItens=useMemo(()=>{
+  if(!atual)return [];
+    const clusters=[];
+    const addItem=(it,origem,data)=>{
+      let c=clusters.find(c=>iaSimilaridade(c.descricao,it.descricao)>=0.82);
+      if(!c){
+        c={descricao:it.descricao,vezes:0,qtd:0,qtdFat:0,valor:0,precos:[],ultima:0,ultimoPreco:null};
+        clusters.push(c);
+      }
+      if(it.descricao.length>c.descricao.length)c.descricao=it.descricao;
+      c.vezes++;
+      if(origem==="NF"){c.qtdFat+=(it.qtd||0);}else{c.qtd+=(it.qtd||0);}
+      c.valor+=(it.total!=null?it.total:(it.qtd&&it.precoUnit?it.qtd*it.precoUnit:0));
+      if(it.precoUnit)c.precos.push({preco:it.precoUnit,qtd:it.qtd||1});
+      if(data>=c.ultima){c.ultima=data;c.ultimoPreco=it.precoUnit;}
+    };
+    for(const g of atual.pedidos){
+      const d=iaData(g.dataPedido)||iaData(g.dataAprovacao);
+      for(const it of iaItensCotacao(g))addItem(it,"cotação",d);
+    }
+    for(const nf of atual.nfs){
+      const d=iaData(nf.emissao);
+      for(const it of iaItensNF(nf))addItem(it,"NF",d);
+    }
+    return clusters.sort((a,b)=>b.vezes-a.vezes||b.valor-a.valor);
+  },[atual]);
+  const precoMedio=(c)=>{
+    const somaQ=c.precos.reduce((a,p)=>a+p.qtd,0);
+    return somaQ?c.precos.reduce((a,p)=>a+p.preco*p.qtd,0)/somaQ:null;
+  };
+  const copiarLista=()=>{
+    const escolhidos=topItens.filter((c,i)=>marcados[i]);
+    const usar=escolhidos.length?escolhidos:topItens.slice(0,15);
+    const texto="Pedido "+(atual?atual.nome:"")+"\n"+usar.map(c=>{
+      const qtdMedia=c.vezes?Math.round((c.qtd||c.qtdFat)/Math.max(1,c.vezes)):0;
+      return "- "+c.descricao+(qtdMedia?" — "+qtdMedia+" un":"");
+    }).join("\n");
+    if(navigator.clipboard)navigator.clipboard.writeText(texto).then(()=>setCopiado(true));
+  };
+
+  return (
+    <div onMouseDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}
+      style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.92)",zIndex:1200,overflowY:"auto",padding:"16px 10px"}}>
+      <div style={{maxWidth:1240,margin:"0 auto",background:"#111827",border:"1px solid #334155",borderRadius:12,padding:16}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:12}}>
+          <div style={{color:"#fff",fontWeight:900,fontSize:17}}>
+            🏭 {atual?atual.nome:"Fornecedores"}
+          </div>
+          <div style={{display:"flex",gap:8}}>
+            {atual&&<button onClick={()=>{setSel(null);setMarcados({});setCopiado(false);}} style={{background:"#1e293b",color:"#e2e8f0",border:"1px solid #475569",borderRadius:8,padding:"8px 16px",cursor:"pointer",fontWeight:700}}>← Todos</button>}
+            <button onClick={onClose} style={{background:"#333",color:"#fff",border:"none",padding:"8px 16px",borderRadius:8,cursor:"pointer",fontWeight:700}}>✕ Fechar</button>
+          </div>
+        </div>
+
+        {!atual&&(
+          <div>
+            <input value={busca} onChange={e=>setBusca(e.target.value)} placeholder="🔍 Buscar fornecedor..."
+              style={{...selStyle,width:"100%",boxSizing:"border-box",marginBottom:12}}/>
+            <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(260px,1fr))",gap:10}}>
+              {lista.map(f=>(
+                <button key={f.nome} onClick={()=>setSel(f.nome)}
+                  style={{textAlign:"left",background:"#0a0a0a",border:"1px solid #1e293b",borderRadius:10,padding:14,cursor:"pointer"}}>
+                  <div style={{color:"#fff",fontWeight:900,fontSize:15,marginBottom:6}}>{f.nome}</div>
+                  <div style={{color:"#94a3b8",fontSize:12,lineHeight:1.7}}>
+                    {f.pedidos.length} pedido(s) · {f.nfs.length} NF(s)<br/>
+                    Cotado {fmtVal(String(f.valorCot))} · Faturado {fmtVal(String(f.valorFat))}<br/>
+                    Última movimentação {fmtData(f.ultima)}
+                    {f.pendentes>0&&<span style={{color:"#fb923c",fontWeight:700}}><br/>⚠️ {f.pendentes} aprovado(s) sem NF</span>}
+                  </div>
+                  <div style={{color:"#64748b",fontSize:11,marginTop:8}}>👆 entrar e ver o que mais peço</div>
+                </button>
+              ))}
+            </div>
+            {lista.length===0&&<div style={{color:"#94a3b8",textAlign:"center",padding:24}}>Nenhum fornecedor encontrado.</div>}
+          </div>
+        )}
+
+        {atual&&(
+          <div>
+            <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:14}}>
+              {[[atual.pedidos.length+" pedido(s)"],[atual.nfs.length+" NF(s)"],
+                ["Cotado "+fmtVal(String(atual.valorCot))],["Faturado "+fmtVal(String(atual.valorFat))],
+                ["Última "+fmtData(atual.ultima)]].map(([t],i)=>(
+                <span key={i} style={{background:"#0a0a0a",border:"1px solid #1e293b",borderRadius:8,padding:"8px 14px",color:"#e2e8f0",fontWeight:800,fontSize:13}}>{t}</span>
+              ))}
+              {atual.contato&&atual.contato.vendedor&&(
+                <span style={{background:"#0a0a0a",border:"1px solid #1e293b",borderRadius:8,padding:"8px 14px",color:"#94a3b8",fontSize:13}}>
+                  Vendedor: {atual.contato.vendedor}{atual.contato.telefone?" · "+atual.contato.telefone:""}
+                </span>
+              )}
+            </div>
+
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+              <div style={{color:"#fff",fontWeight:900,fontSize:15}}>📦 O que mais peço nele</div>
+              <button onClick={copiarLista} style={{background:"#14532d",color:"#bbf7d0",border:"1px solid #16a34a",borderRadius:8,padding:"8px 16px",cursor:"pointer",fontWeight:800}}>
+                {copiado?"✅ Lista copiada":"📋 Copiar lista para pedir"}
+              </button>
+            </div>
+            <div style={{color:"#64748b",fontSize:11,margin:"6px 0 10px"}}>
+              Marque os itens que quer pedir hoje; sem marcar nada, copia os 15 mais pedidos,
+              com a quantidade média por pedido. Itens vêm das cotações lidas e dos XMLs das NFs.
+            </div>
+            {topItens.length===0?(
+              <div style={{color:"#94a3b8",fontSize:13,padding:"16px 0"}}>
+                Ainda sem itens lidos deste fornecedor. Rode o <strong style={{color:"#c7d2fe"}}>🤖 Ler todas com IA</strong> ou
+                importe o XML das NFs dele.
+              </div>
+            ):(
+              <div style={{overflowX:"auto"}}>
+                <table style={{width:"100%",borderCollapse:"collapse"}}>
+                  <thead><tr>
+                    <th style={th}>Pedir</th><th style={th}>Item</th><th style={th}>Vezes</th>
+                    <th style={th}>Qtd cotada</th><th style={th}>Qtd faturada</th><th style={th}>Valor</th>
+                    <th style={th}>Preço médio</th><th style={th}>Último preço</th><th style={th}>Última vez</th>
+                  </tr></thead>
+                  <tbody>
+                    {topItens.map((c,i)=>(
+                      <tr key={i} style={{background:marcados[i]?"#052e16":"transparent"}}>
+                        <td style={td}><input type="checkbox" checked={!!marcados[i]}
+                          onChange={e=>setMarcados(prev=>({...prev,[i]:e.target.checked}))}/></td>
+                        <td style={{...td,whiteSpace:"normal",minWidth:260,fontWeight:700}}>{c.descricao}</td>
+                        <td style={td}>{c.vezes}</td>
+                        <td style={td}>{c.qtd.toLocaleString("pt-BR")}</td>
+                        <td style={{...td,color:"#67e8f9"}}>{c.qtdFat.toLocaleString("pt-BR")}</td>
+                        <td style={{...td,color:"#34d399",fontWeight:700}}>{fmtVal(String(c.valor))}</td>
+                        <td style={td}>{precoMedio(c)!=null?fmtVal(String(precoMedio(c))):"—"}</td>
+                        <td style={td}>{c.ultimoPreco!=null?fmtVal(String(c.ultimoPreco)):"—"}</td>
+                        <td style={td}>{fmtData(c.ultima)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div style={{color:"#fff",fontWeight:900,fontSize:15,margin:"18px 0 8px"}}>🧾 Pedidos recentes</div>
+            {atual.pedidos.slice().sort((a,b)=>(iaData(b.dataPedido)||0)-(iaData(a.dataPedido)||0)).slice(0,15).map((g,i)=>(
+              <div key={i} style={{display:"flex",gap:10,flexWrap:"wrap",padding:"7px 0",borderBottom:"1px solid #1e293b",fontSize:12,color:"#cbd5e1"}}>
+                <span>{g.dataPedido||"—"}</span>
+                <span>{g.numCotacao?"cotação "+g.numCotacao:""}</span>
+                <span style={{color:"#34d399",fontWeight:700}}>{g.valor||""}</span>
+                <span style={{color:"#67e8f9"}}>{nfsDoGrupo(g).length?"NF "+nfsDoGrupo(g).join(", "):"sem NF"}</span>
+                <span style={{color:"#94a3b8"}}>{g.chegouDia?"✅ chegou "+g.chegouDia:(g.faturouDia?"faturado "+g.faturouDia:"")}</span>
+              </div>
+            ))}
+            {atual.pedidos.length===0&&<div style={{color:"#64748b",fontSize:12}}>Sem pedidos registrados; só NFs.</div>}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -2368,6 +3499,10 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
   const [uploadingCotacao, setUploadingCotacao] = useState(false);
   const [analisandoIA, setAnalisandoIA] = useState({});
   const [compararIA, setCompararIA] = useState(null);
+  const [lendoTodas, setLendoTodas] = useState(null);
+  const [showItens, setShowItens] = useState(false);
+  const [showFornecedores, setShowFornecedores] = useState(false);
+  const pararTodasRef = useRef(false);
   const [extras, setExtras] = useState([]);
   const extrasLoaded = useRef(false);
   const [busca, setBusca] = useState("");
@@ -2512,32 +3647,69 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
       valor: x.valor || (dados.valorTotal != null ? fmtVal(String(dados.valorTotal)) : "")
     } : x));
   };
-  const lerCotacaoIA = async (g, file) => {
+  const lerCotacaoIA = async (g, file, silencioso) => {
     setAnalisandoIA(prev => ({...prev, [g._gid]: true}));
     try{
       const dados = await cloudAnalisarCotacao({file: file || null, fileId: cotacaoId(g)});
       aplicarDadosIA(g._gid, dados);
-      const nItens = (dados.itens || []).length;
-      const q = dados.qualidadeLeitura;
-      showToast("🤖 Cotação lida (" + (dados.fonteLeitura || "IA") + "): " + nItens + " item(ns)" + (dados.valorTotal != null ? " · " + fmtVal(String(dados.valorTotal)) : "") + (q && q.score < 80 ? " · ⚠ qualidade " + q.score + "% — confira a leitura" : ""));
+      if(!silencioso){
+        const nItens = (dados.itens || []).length;
+        const q = dados.qualidadeLeitura;
+        showToast("🤖 Cotação lida (" + (dados.fonteLeitura || "IA") + "): " + nItens + " item(ns)" + (dados.valorTotal != null ? " · " + fmtVal(String(dados.valorTotal)) : "") + (q && q.score < 80 ? " · ⚠ qualidade " + q.score + "% — confira a leitura" : ""));
+      }
+      return dados;
     }catch(err){
-      showToast("⚠️ IA não leu a cotação: " + String(err.message || err).substring(0, 140));
+      if(!silencioso) showToast("⚠️ IA não leu a cotação: " + String(err.message || err).substring(0, 140));
+      return null;
     }finally{
       setAnalisandoIA(prev => ({...prev, [g._gid]: false}));
     }
   };
+  const filaLeituraIA = () => grupos.filter(g =>
+    cotacaoLink(g) && !g.chegouDia &&
+    (!g.cotacaoIA || !(g.cotacaoIA.itens || []).length ||
+     ((g.cotacaoIA.qualidadeLeitura || {}).score || 0) < 80));
+  const lerTodasCotacoesIA = async () => {
+    if(lendoTodas){ pararTodasRef.current = true; return; }
+    const fila = filaLeituraIA();
+    if(!fila.length){ showToast("✅ Todas as cotações já foram lidas pela IA"); return; }
+    pararTodasRef.current = false;
+    let lidas = 0, basicas = 0, falhas = 0;
+    for(let i = 0; i < fila.length; i++){
+      if(pararTodasRef.current) break;
+      setLendoTodas({atual: i + 1, total: fila.length, fornecedor: fila[i].fornecedor});
+      const dados = await lerCotacaoIA(fila[i], null, true);
+      if(!dados) falhas++;
+      else if(!(dados.itens || []).length) basicas++;
+      else lidas++;
+    }
+    setLendoTodas(null);
+    showToast("🤖 Leitura em lote: " + lidas + " completa(s), " + basicas + " só com informações básicas (preço), " + falhas + " falha(s)");
+  };
   const confirmarSugestaoNF = (g, sug) => {
     const infCpl = (sug.nf.xmlData && sug.nf.xmlData.infCpl) || "";
     const mPed = infCpl.match(/PEDIDO\s*[:#]?\s*(\d{3,})/i);
-    setGrupos(prev => prev.map(x => x._gid === g._gid ? {
+    setGrupos(prev => prev.map(x => {
+      if(x._gid !== g._gid) return x;
+      const vinculadas = nfsDoGrupo(x);
+      if(!vinculadas.some(v => nfBase(v) === nfBase(sug.nf.numero))) vinculadas.push(sug.nf.numero);
+      const valorCot = iaNum(x.cotacaoIA && x.cotacaoIA.valorTotal) ?? iaNum(x.valor);
+      const somaNF = vinculadas.reduce((acc, numero) => {
+        const achada = (nfs || []).find(n => nfBase(n.numero) === nfBase(numero));
+        return acc + (iaNum(achada && achada.valor) || 0);
+      }, 0);
+      const saldo = (valorCot !== null && somaNF > 0) ? Math.max(0, valorCot - somaNF) : sug.saldo;
+      return {
       ...x,
-      nf: sug.nf.numero,
+      nf: vinculadas[0] || "",
+      nfsVinculadas: vinculadas,
       faturouDia: x.faturouDia || sug.nf.emissao || "",
       numeroPedido: x.numeroPedido || (mPed ? mPed[1] : ""),
-      nfParcial: !!sug.parcial,
-      nfSaldo: sug.saldo,
+      nfParcial: saldo !== null && saldo > 0.05,
+      nfSaldo: saldo,
       emitenteNFConfirmado: sug.nf.emitente || (sug.nf.xmlData && sug.nf.xmlData.emitente) || ""
-    } : x));
+      };
+    }));
     showToast("✅ NF " + sug.nf.numero + " vinculada à cotação de " + g.fornecedor);
   };
   const recusarSugestaoNF = (g, sug) => {
@@ -2570,7 +3742,8 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
     );
   };
   const renderSugestaoNF = (g) => {
-    if(g.nf || g.chegouDia || !isAprovado(g)) return null;
+    if(g.chegouDia || !isAprovado(g)) return null;
+    if(nfsDoGrupo(g).length && !g.nfParcial) return null;
     const sug = sugerirNFsParaGrupo(g, nfs, grupos)[0];
     if(!sug || sug.score < 45) return null;
     const aberto = compararIA === g._gid;
@@ -2579,7 +3752,7 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
       <div style={{border: "1.5px solid #16a34a", background: "#052e16", borderRadius: 10, padding: 12}}>
         <div style={{display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", alignItems: "flex-start"}}>
           <div>
-            <div style={{color: "#4ade80", fontWeight: 800, fontSize: 11, textTransform: "uppercase", letterSpacing: 0.5}}>🤖 Sugestão automática de NF</div>
+            <div style={{color: "#4ade80", fontWeight: 800, fontSize: 11, textTransform: "uppercase", letterSpacing: 0.5}}>{nfsDoGrupo(g).length ? "🤖 Sugestão de NF complementar" : "🤖 Sugestão automática de NF"}</div>
             <div style={{color: "#e2e8f0", fontWeight: 800, fontSize: 14, marginTop: 2}}>
               NF {sug.nf.numero} · {sug.nf.emitente || ""}
             </div>
@@ -2722,15 +3895,28 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
   };
 
   const updG = (gid, field, value) => {
-    setGrupos(prev => prev.map(g => g._gid === gid
-      ? (field === "nf" ? {...g, nf: value, nfParcial: false, nfSaldo: null} : {...g, [field]: value})
-      : g));
+    setGrupos(prev => prev.map(g => {
+      if(g._gid !== gid) return g;
+      if(field === "nfsVinculadas"){
+        const vinculadas = Array.isArray(value) ? value : [];
+        const valorCot = iaNum(g.cotacaoIA && g.cotacaoIA.valorTotal) ?? iaNum(g.valor);
+        const somaNF = vinculadas.reduce((acc, numero) => {
+          const achada = (nfs || []).find(n => nfBase(n.numero) === nfBase(numero));
+          return acc + (iaNum(achada && achada.valor) || 0);
+        }, 0);
+        const saldo = (valorCot !== null && somaNF > 0) ? Math.max(0, valorCot - somaNF) : null;
+        return {...g, nf: vinculadas[0] || "", nfsVinculadas: vinculadas,
+          nfParcial: saldo !== null && saldo > 0.05, nfSaldo: saldo};
+      }
+      if(field === "nf") return {...g, nf: value, nfsVinculadas: value ? [value] : [], nfParcial: false, nfSaldo: null};
+      return {...g, [field]: value};
+    }));
     if(field === "chegouDia"){
       const g = grupos.find(x => x._gid === gid);
-      if(g && g.nf){
-        const nfBase = g.nf.split("/")[0].trim();
-        if(setNfs) setNfs(prev => prev.map(n => n.numero.split("/")[0].trim() === nfBase ? {...n, chegou: value} : n));
-        if(setFretes) setFretes(prev => prev.map(fr => (fr.nfAssociada || "").split("/")[0].trim() === nfBase ? {...fr, chegou: value} : fr));
+      if(g && nfsDoGrupo(g).length){
+        const bases = new Set(nfsDoGrupo(g).map(n => nfBase(n)));
+        if(setNfs) setNfs(prev => prev.map(n => bases.has(nfBase(n.numero)) ? {...n, chegou: value} : n));
+        if(setFretes) setFretes(prev => prev.map(fr => bases.has(nfBase(fr.nfAssociada)) ? {...fr, chegou: value} : fr));
       }
     }
   };
@@ -2755,7 +3941,7 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
 
   const getStatus = (g) => {
     if(g.chegouDia) return {label: "✅ Recebido", color: "#4ade80", bg: "#052e16", border: "#16a34a"};
-    const frVinc = fretes && g.nf ? fretes.find(f => f.nfAssociada && f.nfAssociada.trim() === g.nf.trim()) : null;
+    const frVinc = fretes ? fretes.find(f => f.nfAssociada && nfsDoGrupo(g).some(n => nfBase(n) === nfBase(f.nfAssociada))) : null;
     if(g.faturouDia && g.nf) return {label: "📄 Faturado — aguardando chegar", color: "#67e8f9", bg: "#0c2a3a", border: "#0891b2"};
     if(frVinc) return {label: "🚚 Frete em trânsito", color: "#a78bfa", bg: "#1a0a2a", border: "#7c3aed"};
     if(g.nf) return {label: "📄 NF vinculada — aguardando chegar", color: "#67e8f9", bg: "#0c2a3a", border: "#0891b2"};
@@ -2765,7 +3951,7 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
 
   const alertaChegada = (g) => {
     if(g.chegouDia) return null;
-    const fr = fretes && g.nf ? fretes.find(f => f.nfAssociada && String(f.nfAssociada).trim() === String(g.nf).trim()) : null;
+    const fr = fretes ? fretes.find(f => f.nfAssociada && nfsDoGrupo(g).some(n => nfBase(n) === nfBase(f.nfAssociada))) : null;
     const raw = g.previsaoChegada || fr?.previsao;
     if(!raw) return null;
     const m = String(raw).match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
@@ -2800,13 +3986,11 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
   const filtrados = listaAtual.filter(g => {
     if(!search) return true;
     const s = search.toLowerCase();
-    const nfBase = (g.nf || "").split("/")[0].trim();
     const searchBase = search.split("/")[0].trim();
     return (
       g.fornecedor?.toLowerCase().includes(s) ||
       (g.numeroPedido || "").includes(s) ||
-      (g.nf || "").includes(s) ||
-      nfBase === searchBase ||
+      nfsDoGrupo(g).some(n => n.includes(s) || nfBase(n) === searchBase) ||
       (g.numCotacao || "").includes(s)
     );
   });
@@ -2932,7 +4116,7 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
             {!g.faturouDia && !g.chegouDia && campo("Cobrar fornecedor", botaoZap(g))}
             {campo("Nº pedido", <input value={g.numeroPedido || ""} onChange={e => updG(g._gid, "numeroPedido", e.target.value)} placeholder="pedido..." style={{...iSt, color: "#a5b4fc", width: 100}}/>)}
             {campo("Faturou", <ChegouInput value={g.faturouDia} onSave={v => updG(g._gid, "faturouDia", v)}/>)}
-            {campo("NF-e (vincular)", <NfLinker g={g} nfs={nfs} grupos={grupos} onSave={v => updG(g._gid, "nf", v)} navegarParaNF={navegarParaNF}/>)}
+            {campo("NF-e (vincular)", <NfLinker g={g} nfs={nfs} grupos={grupos} onSave={v => updG(g._gid, "nfsVinculadas", v)} navegarParaNF={navegarParaNF}/>)}
             {campo("Chegou", <ChegouInput value={g.chegouDia} onSave={v => updG(g._gid, "chegouDia", v)}/>)}
             {campo("Valor", <input value={g.valor || ""} onChange={e => updG(g._gid, "valor", e.target.value)} placeholder="R$ ..." style={{...iSt, color: "#34d399", width: 105}}/>)}
           </div>
@@ -2973,6 +4157,8 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
       {syncPed !== "idle" && <div style={{display: "flex", alignItems: "center", gap: 8, background: syncPed === "syncing" ? "#1c1200" : "#052e16", border: `1px solid ${syncPed === "syncing" ? "#ca8a04" : "#16a34a"}`, borderRadius: 8, padding: "8px 16px", marginBottom: 14, fontSize: 12, color: syncPed === "syncing" ? "#fbbf24" : "#4ade80", fontWeight: 600}}><span style={{width: 8, height: 8, borderRadius: "50%", background: syncPed === "syncing" ? "#fbbf24" : "#4ade80", display: "inline-block"}}/>{syncPed === "syncing" ? "☁️ Carregando pedidos..." : "☁️ Sincronizado ✓"}</div>}
 
       <CalendarioCompras grupos={grupos} sheetsUrl={sheetsUrl}/>
+      {showItens && <RelatorioItens grupos={grupos} nfs={nfs} onClose={() => setShowItens(false)}/>}
+      {showFornecedores && <EspacoFornecedores grupos={grupos} nfs={nfs} extras={extras} onClose={() => setShowFornecedores(false)}/>}
 
       <div style={{display: "flex", gap: 2, borderBottom: "1px solid #2a2a2a", marginBottom: 14, flexWrap: "wrap"}}>
         {subTabs.map(([id, lb, ct, cor]) => (
@@ -2984,6 +4170,12 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
 
       <div style={{display: "flex", gap: 10, marginBottom: 14, flexWrap: "wrap"}}>
         <input value={search} onChange={e => setSearch(e.target.value)} placeholder="🔍 Buscar fornecedor, nº pedido, cotação ou NF..." style={{flex: 1, minWidth: 200, background: "#141414", border: "1px solid #2a2a2a", borderRadius: 8, padding: "8px 14px", color: "#e2e8f0", fontSize: 13}}/>
+        <button onClick={() => setShowFornecedores(true)} title="Entrar num fornecedor e ver o que mais pede nele" style={{background: "#1a1000", color: "#fbbf24", border: "1px solid #f59e0b", borderRadius: 8, padding: "9px 16px", cursor: "pointer", fontWeight: 800, fontSize: 13, whiteSpace: "nowrap"}}>🏭 Fornecedores</button>
+        <button onClick={() => setShowItens(true)} title="Pedidos agrupados por item, com filtro de período" style={{background: "#052e16", color: "#86efac", border: "1px solid #16a34a", borderRadius: 8, padding: "9px 16px", cursor: "pointer", fontWeight: 800, fontSize: 13, whiteSpace: "nowrap"}}>📦 Itens por período</button>
+        <button onClick={lerTodasCotacoesIA} title="Lê de uma vez todas as cotações ainda não lidas ou com leitura fraca; se não montar os itens, guarda pelo menos o preço"
+          style={{background: lendoTodas ? "#7f1d1d" : "#1e1b4b", color: "#c7d2fe", border: "1px solid #4f46e5", borderRadius: 8, padding: "9px 16px", cursor: "pointer", fontWeight: 800, fontSize: 13, whiteSpace: "nowrap"}}>
+          {lendoTodas ? "⏹ Parar (" + lendoTodas.atual + "/" + lendoTodas.total + " · " + lendoTodas.fornecedor + ")" : "🤖 Ler todas com IA (" + filaLeituraIA().length + ")"}
+        </button>
         <button onClick={() => setShowModal(true)} style={{background: "#cc0000", color: "#fff", border: "none", borderRadius: 8, padding: "9px 20px", cursor: "pointer", fontWeight: 700, fontSize: 13, whiteSpace: "nowrap"}}>➕ Nova cotação</button>
       </div>
 
