@@ -1554,7 +1554,7 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
   );
 }
 
-const FR_EMPTY={transportadora:"",nf:"",nfAssociada:"",pedido:"",origem:"",destino:"",previsao:"",valor:"",rastreio:"",obs:"",chegou:""};
+const FR_EMPTY={transportadora:"",nf:"",nfAssociada:"",pedido:"",origem:"",destino:"",previsao:"",valor:"",rastreio:"",obs:"",chegou:"",vencimentoBoleto:"",vencimentoConfirmado:false,pago:""};
 function FretesTab({fretes,setFretes,nfs,setNfs,onChegouSync}){
   const[sub,setSub]=useState("pendentes");
   const[showForm,setShowForm]=useState(false);
@@ -1641,7 +1641,7 @@ function FretesTab({fretes,setFretes,nfs,setNfs,onChegouSync}){
   };
 
   const handleChegou=(frId,chegou)=>{
-    setFretes(prev=>prev.map(f=>f.id===frId?{...f,chegou}:f));
+    setFretes(prev=>prev.map(f=>f.id===frId?{...f,chegou,vencimentoBoleto:f.vencimentoBoleto||(chegou?iaSomaDias(chegou,2):"")}:f));
     const fr=fretes.find(f=>f.id===frId);
     if(fr&&fr.nfAssociada){
       const nfBase=fr.nfAssociada.split("/")[0].trim();
@@ -1700,7 +1700,7 @@ function FretesTab({fretes,setFretes,nfs,setNfs,onChegouSync}){
                 ["🚚 Transportadora",detailFrete.transportadora], ["📄 CT-e",detailFrete.nf], ["📅 Emissão",detailFrete.emissao],
                 ["🔗 NF vinculada",detailFrete.nfAssociada], ["🛒 Pedido",detailFrete.pedido], ["📍 Origem",detailFrete.origem],
                 ["🏁 Destino",detailFrete.destino], ["📆 Previsão",detailFrete.previsao], ["💰 Valor",detailFrete.valor],
-                ["🔎 Rastreio",detailFrete.rastreio], ["📦 Chegou em",detailFrete.chegou], ["🗓️ Cadastro",detailFrete.dataCadastro]
+                ["🔎 Rastreio",detailFrete.rastreio], ["📦 Chegou em",detailFrete.chegou], ["🧾 Vencimento boleto",detailFrete.vencimentoBoleto], ["✅ Pago em",detailFrete.pago], ["🗓️ Cadastro",detailFrete.dataCadastro]
               ].map(([label,value])=><div key={label} style={{background:"#0a0a0a",border:"1px solid #263244",borderRadius:8,padding:"10px 12px"}}><div style={{fontSize:10,color:"#64748b",fontWeight:700,marginBottom:4}}>{label}</div><div style={{fontSize:13,color:value?"#e2e8f0":"#475569",wordBreak:"break-word"}}>{value||"Não informado"}</div></div>)}
             </div>
             <div style={{marginTop:12,background:"#0a0a0a",border:"1px solid #263244",borderRadius:8,padding:"12px"}}><div style={{fontSize:10,color:"#64748b",fontWeight:700,marginBottom:5}}>📝 OBSERVAÇÕES</div><div style={{fontSize:13,color:detailFrete.obs?"#cbd5e1":"#475569",whiteSpace:"pre-wrap"}}>{detailFrete.obs||"Nenhuma observação"}</div></div>
@@ -1871,7 +1871,7 @@ function FretesTab({fretes,setFretes,nfs,setNfs,onChegouSync}){
         <div style={{background:"#141414",borderRadius:12,padding:20,marginBottom:20,border:"1px solid #2a2a2a"}}>
           <h3 style={{margin:"0 0 14px",fontSize:15,color:"#ff9999"}}>{editId?"✏️ Editar Frete":"🚚 Novo Frete"}</h3>
           <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(180px,1fr))",gap:12}}>
-            {[["transportadora","Transportadora *"],["nf","Nº CT-e"],["nfAssociada","NF Vinculada"],["pedido","Nº Pedido"],["origem","Origem"],["destino","Destino"],["previsao","Previsão"],["valor","Valor (R$)"],["rastreio","Rastreio"],["chegou","Data de Chegada"]].map(([k,l])=>(
+            {[["transportadora","Transportadora *"],["nf","Nº CT-e"],["nfAssociada","NF Vinculada"],["pedido","Nº Pedido"],["origem","Origem"],["destino","Destino"],["previsao","Previsão"],["valor","Valor (R$)"],["rastreio","Rastreio"],["chegou","Data de Chegada"],["vencimentoBoleto","Vencimento boleto"],["pago","Pago em"]].map(([k,l])=>(
               <div key={k}><label style={{fontSize:12,color:"#94a3b8",display:"block",marginBottom:4}}>{l}</label><input value={form[k]||""} onChange={e=>setForm(p=>({...p,[k]:e.target.value}))} style={inp}/></div>
             ))}
             <div style={{gridColumn:"1/-1"}}><label style={{fontSize:12,color:"#94a3b8",display:"block",marginBottom:4}}>Observações</label><input value={form.obs||""} onChange={e=>setForm(p=>({...p,obs:e.target.value}))} style={inp}/></div>
@@ -1916,7 +1916,7 @@ function FretesTab({fretes,setFretes,nfs,setNfs,onChegouSync}){
 }
 
 function App(){
-  const[tab,setTab]=useState("pedidos");
+  const[tab,setTab]=useState("notificacoes");
   const[nfs,setNfs]=useState([]);
   const[fretes,setFretes]=useState([]);
   const [chegouApply, setChegouApply] = useState(null);
@@ -2108,7 +2108,8 @@ function App(){
     }
   };
 
-    const tabs=[{id:"pedidos",label:"📦 Pedidos",color:"#f59e0b"},{id:"nf",label:"🧾 NF-e",color:"#cc0000"},{id:"fretes",label:"🚚 Fretes",color:"#ff4444"}];
+    const pendBoleto=fretes.filter(f=>f.chegou&&!f.pago&&!f.vencimentoConfirmado).length;
+    const tabs=[{id:"notificacoes",label:"🔔 Notificações"+(pendBoleto?" ("+pendBoleto+")":""),color:"#f97316"},{id:"pedidos",label:"📦 Pedidos",color:"#f59e0b"},{id:"nf",label:"🧾 NF-e",color:"#cc0000"},{id:"fretes",label:"🚚 Fretes",color:"#ff4444"}];
 
   const syncDot={idle:{c:"#334155",t:"Sem nuvem"},syncing:{c:"#fbbf24",t:"Sincronizando..."},ok:{c:"#4ade80",t:"Nuvem OK"},error:{c:"#f87171",t:"Erro na nuvem"}};
   const sd=(syncStatus==="idle"&&isConnected)?{c:"#22c55e",t:"Nuvem conectada"}:syncDot[syncStatus];
@@ -2200,7 +2201,9 @@ Não precisa acrescentar nada nele para a IA funcionar.`}
       <div style={{padding:"24px 28px"}}>
         {tab==="nf"&&<NfTab nfs={nfs} setNfs={setNfs} fretes={fretes} setFretes={setFretes} highlightNF={highlightNF} onHighlightDone={()=>setHighlightNF(null)} navegarParaPedido={navegarParaPedido} onChegouSync={onChegouSync}/>}
         {tab==="fretes"&&<FretesTab fretes={fretes} setFretes={setFretes} nfs={nfs} setNfs={setNfs} onChegouSync={onChegouSync}/>}
+        {tab==="notificacoes"&&<AlertasIA nfs={nfs} fretes={fretes} setFretes={setFretes}/>}
         {tab==="pedidos"&&<PedidosTab sheetsUrl={sheetsUrl} nfs={nfs} setNfs={setNfs} fretes={fretes} setFretes={setFretes} navegarParaNF={navegarParaNF} highlightPedido={highlightPedido} onHighlightPedidoDone={()=>setHighlightPedido(null)} onChegouApply={chegouApply}/>}
+        <BatePapoIA nfs={nfs} setNfs={setNfs} fretes={fretes} setFretes={setFretes} onChegouSync={onChegouSync}/>
       </div>
     </div>
   );
@@ -3480,6 +3483,534 @@ function EspacoFornecedores({grupos, nfs, extras, onClose}){
   );
 }
 
+function iaSomaDias(dataBR,dias){
+  const d=iaData(dataBR);if(d===null)return "";
+  return new Date(d+dias*86400000).toLocaleDateString("pt-BR");
+}
+// ---------- Bate-papo com a IA do sistema ----------
+// Botão flutuante que abre um chat que enxerga os dados da tela
+// (pedidos, NFs e fretes). Sem chave Gemini, responde com consultas
+// locais aos dados; com a chave nas configurações, conversa livre
+// com o Gemini recebendo um resumo dos dados como contexto.
+function BatePapoIA({nfs,setNfs,fretes,setFretes,onChegouSync}){
+  // pedidos ficam na aba Pedidos; lê a cópia salva, sempre fresca
+  const grupos=(()=>{try{const d=JSON.parse(localStorage.getItem(STORAGE_PED_V2)||"[]");return Array.isArray(d)?d:[];}catch{return[];}})();
+  const [aberto,setAberto]=useState(false);
+  const [msgs,setMsgs]=useState([{de:"ia",texto:"Oi, Leandro! Eu vejo os pedidos, NFs e fretes que estão no sistema. Pergunta aí: o que está pendente, aprovado sem NF, quanto comprou de um item, o que mais pede num fornecedor, vencimentos próximos..."}]);
+  const [texto,setTexto]=useState("");
+  const [pensando,setPensando]=useState(false);
+  const fimRef=useRef(null);
+  useEffect(()=>{if(fimRef.current)fimRef.current.scrollIntoView({behavior:"smooth"});},[msgs,aberto]);
+
+  const chaveGemini=()=>{try{return localStorage.getItem("gemini_api_key_v1")||"";}catch{return "";}};
+  const calendario=()=>{
+    try{
+      const salvo=JSON.parse(localStorage.getItem(STORAGE_CAL_V1)||"null");
+      if(salvo&&Object.keys(salvo).length)return salvo;
+    }catch{}
+    return CALENDARIO_DEFAULT;
+  };
+  const topItensFornecedor=(nome)=>{
+    const cont={};
+    const add=(itens)=>{for(const it of itens){
+      if(!cont[it.descricao])cont[it.descricao]={vezes:0,qtd:0};
+      cont[it.descricao].vezes++;cont[it.descricao].qtd+=(it.qtd||0);
+    }};
+    for(const g of grupos||[]){
+      if(iaSimilaridade(g.fornecedor,nome)>=0.45||iaNorm(g.fornecedor).includes(iaNorm(nome)))add(iaItensCotacao(g));
+    }
+    for(const n of nfs||[]){
+      if(iaSimilaridade(n.emitente,nome)>=0.45||iaNorm(n.emitente).includes(iaNorm(nome)))add(iaItensNF(n));
+    }
+    return Object.entries(cont).sort((a,b)=>b[1].vezes-a[1].vezes).slice(0,6);
+  };
+  const pedidosDoFornecedor=(nome)=>(grupos||[]).filter(g=>
+    iaSimilaridade(g.fornecedor,nome)>=0.45||iaNorm(g.fornecedor).includes(iaNorm(nome)));
+  const statusGrupo=(g)=>{
+    if(g.chegouDia)return "recebido";
+    if(nfsDoGrupo(g).length)return "faturado";
+    if(g.dataAprovacao||g.numeroPedido)return "aprovado sem NF";
+    return "pendente de aprovação";
+  };
+  const resumoDados=()=>{
+    const linhas=[];
+    linhas.push("Hoje: "+new Date().toLocaleDateString("pt-BR"));
+    linhas.push("Pedidos/cotações: "+(grupos||[]).length+" | NFs: "+(nfs||[]).length+" | Fretes: "+(fretes||[]).length);
+    const porStatus={};
+    for(const g of grupos||[])porStatus[statusGrupo(g)]=(porStatus[statusGrupo(g)]||0)+1;
+    linhas.push("Pedidos por status: "+Object.entries(porStatus).map(([k,v])=>k+"="+v).join(", "));
+    const cal=calendario();
+    linhas.push("\nCALENDÁRIO DE COMPRAS SEMANAL (fornecedor do dia):");
+    for(const dia of ["seg","ter","qua","qui","sex","sab","dom"]){
+      if(cal[dia]&&cal[dia].length)linhas.push(DIAS_LABEL[dia]+": "+cal[dia].join(", "));
+    }
+    linhas.push("Hoje é "+DIAS_LABEL[getDiaAtual()]+", fornecedores do dia: "+((cal[getDiaAtual()]||[]).join(", ")||"nenhum"));
+    linhas.push("\nPEDIDOS (fornecedor | cotação | pedido | data | valor | status | NFs):");
+    for(const g of (grupos||[]).slice(0,120)){
+      linhas.push([g.fornecedor,g.numCotacao||"",g.numeroPedido||"",g.dataPedido||g.dataAprovacao||"",g.valor||"",statusGrupo(g),nfsDoGrupo(g).join(",")].join(" | "));
+    }
+    linhas.push("\nNFs (número | emitente | emissão | valor | chegou):");
+    for(const n of (nfs||[]).slice(0,120)){
+      linhas.push([n.numero,n.emitente||"",n.emissao||"",n.valor||"",n.chegou||"não"].join(" | "));
+    }
+    linhas.push("\nITENS MAIS PEDIDOS (cotação+NF):");
+    const cont={};
+    const addItens=(itens)=>{for(const it of itens){const k=it.descricao;if(!cont[k])cont[k]={vezes:0,qtd:0};cont[k].vezes++;cont[k].qtd+=(it.qtd||0);}};
+    for(const g of grupos||[])addItens(iaItensCotacao(g));
+    for(const n of nfs||[])addItens(iaItensNF(n));
+    Object.entries(cont).sort((a,b)=>b[1].vezes-a[1].vezes).slice(0,40)
+      .forEach(([k,v])=>linhas.push(k+" | "+v.vezes+"x | qtd "+v.qtd));
+    linhas.push("\nVENCIMENTOS (duplicatas das NFs com XML):");
+    for(const n of nfs||[]){
+      for(const dup of (n.xmlData&&n.xmlData.dups)||[]){
+        linhas.push("NF "+n.numero+" | "+(n.emitente||"")+" | vence "+dup.dVenc+" | "+dup.vDup);
+      }
+    }
+    return linhas.join("\n").slice(0,24000);
+  };
+
+  const responderLocal=(pergunta)=>{
+    const q=iaNorm(pergunta);
+    const listaPedidos=(arr,titulo)=>{
+      if(!arr.length)return titulo+": nenhum. 🎉";
+      return titulo+" ("+arr.length+"):\n"+arr.slice(0,15).map(g=>
+        "• "+g.fornecedor+(g.numCotacao?" cotação "+g.numCotacao:"")+" — "+(g.valor||"sem valor")+" — "+(g.dataPedido||g.dataAprovacao||"sem data")).join("\n")
+        +(arr.length>15?"\n... e mais "+(arr.length-15):"");
+    };
+    if(/SEM NF|APROVADO.*NF|FATURAR|FATUROU/.test(q)){
+      return listaPedidos((grupos||[]).filter(g=>statusGrupo(g)==="aprovado sem NF"),"Aprovados aguardando NF");
+    }
+    if(/PENDENTE|APROVA/.test(q)){
+      return listaPedidos((grupos||[]).filter(g=>statusGrupo(g)==="pendente de aprovação"),"Pendentes de aprovação");
+    }
+    if(/CHEGOU|CHEGAR|RECEBID|ENTREG/.test(q)){
+      const aguardando=(nfs||[]).filter(n=>!n.chegou);
+      return "NFs aguardando chegada: "+aguardando.length+"\n"+aguardando.slice(0,15).map(n=>
+        "• NF "+n.numero+" — "+(n.emitente||"")+" — "+(n.valor||"")).join("\n");
+    }
+    if(/VENC|DUPLICATA|PAGAR|BOLETO/.test(q)){
+      const hoje=Date.now();const venc=[];
+      for(const n of nfs||[])for(const dup of (n.xmlData&&n.xmlData.dups)||[]){
+        const d=iaData(dup.dVenc);if(d)venc.push({nf:n.numero,emitente:n.emitente,dVenc:dup.dVenc,vDup:dup.vDup,d});
+      }
+      venc.sort((a,b)=>a.d-b.d);
+      const proximas=venc.filter(v=>v.d>=hoje-86400000).slice(0,15);
+      const boletos=(fretes||[]).filter(fr=>fr.chegou&&!fr.pago).map(fr=>({
+        texto:"• "+(fr.vencimentoBoleto||iaSomaDias(fr.chegou,2))+" — boleto frete "+(fr.transportadora||"")
+          +" NF "+(fr.nfAssociada||"s/n")+(fr.valor?" — "+fr.valor:"")
+          +(fr.vencimentoBoleto?"":" (estimado: chegada +2 dias, quando o boleto fica visível)")
+      }));
+      if(!proximas.length&&!boletos.length)return "Nenhum vencimento próximo: nem duplicata de NF, nem boleto de frete em aberto.";
+      return "Próximos vencimentos:\n"
+        +proximas.map(v=>"• "+v.dVenc+" — NF "+v.nf+" "+(v.emitente||"")+" — "+v.vDup).join("\n")
+        +(boletos.length?(proximas.length?"\n":"")+boletos.join("\n"):"");
+    }
+    if(/PEDIR|FORNECEDOR DO DIA|DIA DE PEDIR|COMPRAR HOJE|PEDIDO DE HOJE/.test(q)||
+       (/HOJE/.test(q)&&/ITEM|QUAIS|QUE|DEVEMOS|PRECISA/.test(q))){
+      const cal=calendario();
+      const dia=getDiaAtual();
+      const marcas=cal[dia]||[];
+      if(!marcas.length)return "Hoje é "+DIAS_LABEL[dia]+" e não tem fornecedor no calendário de compras.";
+      let resp="Hoje é "+DIAS_LABEL[dia]+". Fornecedores do dia no teu calendário: "+marcas.join(", ")+".\n";
+      for(const marca of marcas){
+        const peds=pedidosDoFornecedor(marca);
+        const abertos=peds.filter(g=>statusGrupo(g)!=="recebido");
+        const top=topItensFornecedor(marca);
+        resp+="\n🏭 "+marca+" — "+peds.length+" pedido(s) no histórico"
+          +(abertos.length?", "+abertos.length+" em aberto ("+abertos.map(g=>statusGrupo(g)).join(", ")+")":"")
+          +"\n"+(top.length
+            ? top.map(([k,v])=>"   • "+k+" — "+v.vezes+"x, qtd total "+v.qtd+(v.vezes?" (média "+Math.round(v.qtd/v.vezes)+"/pedido)":"")).join("\n")
+            : "   • ainda sem itens lidos dele no sistema");
+      }
+      resp+="\n\nIsso é o que tu costumas pedir neles, pelo histórico de cotações lidas e XMLs. Confere o estoque antes de fechar a lista.";
+      return resp;
+    }
+    if(/RESUMO|COMO ESTA|COMO TA|SITUACAO/.test(q)){
+      const porStatus={};
+      for(const g of grupos||[])porStatus[statusGrupo(g)]=(porStatus[statusGrupo(g)]||0)+1;
+      return "Resumo de agora:\n"
+        +"• Pedidos/cotações: "+(grupos||[]).length+" ("+Object.entries(porStatus).map(([k,v])=>v+" "+k).join(", ")+")\n"
+        +"• NFs: "+(nfs||[]).length+" ("+(nfs||[]).filter(n=>!n.chegou).length+" aguardando chegada)\n"
+        +"• Fretes: "+(fretes||[]).length;
+    }
+    // busca por fornecedor citado na pergunta
+    const fornecedores=[...new Set((grupos||[]).map(g=>g.fornecedor).filter(Boolean))];
+    const forn=fornecedores.find(f=>iaTokens(f).some(t=>t.length>=4&&q.includes(t)));
+    if(forn){
+      const peds=(grupos||[]).filter(g=>g.fornecedor===forn);
+      const cont={};
+      for(const g of peds)for(const it of iaItensCotacao(g)){
+        if(!cont[it.descricao])cont[it.descricao]={vezes:0,qtd:0};
+        cont[it.descricao].vezes++;cont[it.descricao].qtd+=(it.qtd||0);
+      }
+      const top=Object.entries(cont).sort((a,b)=>b[1].vezes-a[1].vezes).slice(0,10);
+      return forn+": "+peds.length+" pedido(s).\n"
+        +(top.length?"O que mais pede:\n"+top.map(([k,v])=>"• "+k+" — "+v.vezes+"x, qtd "+v.qtd).join("\n")
+          :"Ainda sem itens lidos dele. Rode o Ler todas com IA ou importe os XMLs.");
+    }
+    // busca por item citado
+    const termos=iaTokens(pergunta).filter(t=>t.length>=4);
+    if(termos.length){
+      let vezes=0,qtd=0,valor=0;const achados=new Set();
+      const varrer=(itens,origem)=>{
+        for(const it of itens){
+          if(termos.some(t=>iaNorm(it.descricao).includes(t))){
+            vezes++;qtd+=(it.qtd||0);valor+=(it.total||0);achados.add(it.descricao+" ("+origem+")");
+          }
+        }
+      };
+      for(const g of grupos||[])varrer(iaItensCotacao(g),"cotação");
+      for(const n of nfs||[])varrer(iaItensNF(n),"NF");
+      if(vezes)return "Achei "+vezes+" ocorrência(s), quantidade total "+qtd+", valor somado "+fmtVal(String(valor))+":\n"
+        +[...achados].slice(0,12).map(a=>"• "+a).join("\n");
+    }
+    return "Consigo responder direto dos dados: pendentes, aprovado sem NF, NFs aguardando chegada, vencimentos, resumo, um fornecedor pelo nome ou um item (ex.: \"quanto comprei de luva?\").\n\nPara conversar livre igual ao Gemini, cadastra a chave Gemini nas configurações do sistema — aí eu respondo qualquer pergunta vendo esses mesmos dados.";
+  };
+
+  const responderGemini=async(pergunta)=>{
+    const chave=chaveGemini();
+    const prompt="Você é o assistente do sistema Controle Diário – Master EPI, do Leandro, comprador de EPIs. "
+      +"Responda em português, direto e curto, usando SOMENTE os dados abaixo do sistema dele. "
+      +"Se o dado não estiver aí, diga que não está no sistema.\n\nDADOS DO SISTEMA:\n"+resumoDados()
+      +"\n\nPERGUNTA DO LEANDRO: "+pergunta;
+    const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key="+encodeURIComponent(chave),{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({contents:[{parts:[{text:prompt}]}]})
+    });
+    if(!r.ok)throw new Error("Gemini respondeu "+r.status);
+    const j=await r.json();
+    const texto=j&&j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts
+      ?j.candidates[0].content.parts.map(p=>p.text||"").join(""):"";
+    if(!texto)throw new Error("resposta vazia");
+    return texto;
+  };
+
+  const comandoChegou=(pergunta)=>{
+    const q=iaNorm(pergunta);
+    const m=q.match(/NF\s*(\d{3,})/)||q.match(/(\d{3,})\s*CHEGOU/);
+    if(!m||!/CHEGOU|CHEGAR|RECEBI|ENTREGOU/.test(q))return null;
+    const base=m[1].replace(/^0+/,"");
+    const achadas=(nfs||[]).filter(n=>String(n.numero).split("/")[0].trim().replace(/^0+/,"")===base);
+    if(!achadas.length)return "Não achei a NF "+m[1]+" no sistema. Confere o número ou importa o XML dela primeiro.";
+    if(achadas.length>1&&!q.includes("/")){
+      return "Achei mais de uma NF "+m[1]+": "+achadas.map(n=>n.numero+" ("+(n.emitente||"")+")").join(", ")
+        +". Me diz qual série chegou, ex.: \"NF "+achadas[0].numero+" chegou hoje\".";
+    }
+    const nf=achadas[0];
+    const data=today();
+    if(nf.chegou)return "A NF "+nf.numero+" ("+(nf.emitente||"")+") já estava marcada como chegada em "+nf.chegou+". Não mexi em nada.";
+    if(setNfs)setNfs(prev=>prev.map(n=>n.id===nf.id?{...n,chegou:data}:n));
+    if(setFretes)setFretes(prev=>prev.map(fr=>String(fr.nfAssociada||"").split("/")[0].trim()===String(nf.numero).split("/")[0].trim()?{...fr,chegou:data,vencimentoBoleto:fr.vencimentoBoleto||iaSomaDias(data,2)}:fr));
+    if(onChegouSync)onChegouSync(String(nf.numero).split("/")[0].trim(),data);
+    return "✅ Pronto! Baixei a chegada da NF "+nf.numero+" ("+(nf.emitente||"")+(nf.valor?", "+nf.valor:"")+") com data de hoje, "+data+". Atualizei a aba NF-e, o frete ligado e o pedido vinculado.";
+  };
+  const salvarPedidos=(novos)=>{
+    try{localStorage.setItem(STORAGE_PED_V2,JSON.stringify(novos));}catch{}
+    cloudSave(STORAGE_PED_V2,novos);
+    try{window.dispatchEvent(new CustomEvent("ia-pedidos-atualizar",{detail:novos}));}catch{}
+  };
+  const acharFornecedorNaFrase=(q)=>{
+    const nomes=[...new Set((grupos||[]).map(g=>g.fornecedor).filter(Boolean))];
+    return nomes.find(f=>iaTokens(f).some(t=>t.length>=3&&q.includes(t)));
+  };
+  const comandoGeral=(pergunta)=>{
+    const q=iaNorm(pergunta);
+    // vincular NF X na cotação/fornecedor Y
+    if(/VINCUL|ASSOCI|LIGA/.test(q)){
+      const m=q.match(/NF\s*(\d{3,})/);
+      if(!m)return "Me diz o número da NF pra vincular, ex.: \"vincula a NF 7230 na cotação da Facintos\".";
+      const base=m[1].replace(/^0+/,"");
+      const nf=(nfs||[]).find(n=>String(n.numero).split("/")[0].trim().replace(/^0+/,"")===base);
+      if(!nf)return "Não achei a NF "+m[1]+" no sistema pra vincular.";
+      const forn=acharFornecedorNaFrase(q);
+      const numCot=(q.match(/COTACAO\s*(\d{2,})/)||[])[1];
+      let candidatos=(grupos||[]).filter(g=>!g.chegouDia);
+      if(numCot)candidatos=candidatos.filter(g=>String(g.numCotacao||"").replace(/\D/g,"")===numCot);
+      else if(forn)candidatos=candidatos.filter(g=>g.fornecedor===forn);
+      else return "Vincular a NF "+nf.numero+" em qual cotação? Me diz o fornecedor ou o número da cotação.";
+      candidatos=candidatos.filter(g=>!nfsDoGrupo(g).some(x=>String(x).split("/")[0].trim()===String(nf.numero).split("/")[0].trim()));
+      if(!candidatos.length)return "Não achei cotação em aberto"+(forn?" da "+forn:"")+" sem essa NF já vinculada.";
+      if(candidatos.length>1){
+        return "Achei "+candidatos.length+" cotações em aberto"+(forn?" da "+forn:"")+": "
+          +candidatos.slice(0,6).map(g=>"cotação "+(g.numCotacao||"s/n")+" ("+(g.valor||"sem valor")+")").join(", ")
+          +". Me diz o número da cotação certa.";
+      }
+      const alvo=candidatos[0];
+      const novos=(grupos||[]).map(g=>g.id===alvo.id?{...g,
+        nf:g.nf||nf.numero,
+        nfsVinculadas:[...new Set([...(g.nfsVinculadas||[]),nf.numero])],
+        faturouDia:g.faturouDia||nf.emissao||today(),
+        emitenteNFConfirmado:nf.emitente||g.emitenteNFConfirmado
+      }:g);
+      salvarPedidos(novos);
+      return "✅ Vinculei a NF "+nf.numero+" ("+(nf.emitente||"")+") na cotação "+(alvo.numCotacao||"s/n")+" da "+alvo.fornecedor+".";
+    }
+    // aprovar pedido do fornecedor X
+    if(/APROVA/.test(q)){
+      const forn=acharFornecedorNaFrase(q);
+      if(!forn)return "Aprovar o pedido de qual fornecedor? Me diz o nome.";
+      const pendentes=(grupos||[]).filter(g=>g.fornecedor===forn&&statusGrupo(g)==="pendente de aprovação");
+      if(!pendentes.length)return "Não tem pedido pendente de aprovação da "+forn+".";
+      if(pendentes.length>1)return "Tem "+pendentes.length+" pendentes da "+forn+": "
+        +pendentes.map(g=>"cotação "+(g.numCotacao||"s/n")+" ("+(g.valor||"sem valor")+")").join(", ")
+        +". Aprova pela tela pra não errar, ou me diz o número da cotação.";
+      const alvo=pendentes[0];
+      salvarPedidos((grupos||[]).map(g=>g.id===alvo.id?{...g,dataAprovacao:today()}:g));
+      return "✅ Aprovei o pedido da "+forn+" (cotação "+(alvo.numCotacao||"s/n")+", "+(alvo.valor||"sem valor")+") com data de hoje.";
+    }
+    // paguei o boleto do frete
+    if(/PAGUEI|PAGO|BAIXA.*BOLETO/.test(q)&&/FRETE|BOLETO/.test(q)){
+      const m=q.match(/NF\s*(\d{3,})/);
+      let candidatos=(fretes||[]).filter(fr=>fr.chegou&&!fr.pago);
+      if(m)candidatos=candidatos.filter(fr=>String(fr.nfAssociada||"").split("/")[0].trim().replace(/^0+/,"")===m[1].replace(/^0+/,""));
+      else{
+        const forn=acharFornecedorNaFrase(q);
+        if(forn)candidatos=candidatos.filter(fr=>iaNorm(fr.transportadora).includes(iaTokens(forn)[0]||""));
+      }
+      if(!candidatos.length)return "Não achei boleto de frete em aberto"+(m?" da NF "+m[1]:"")+".";
+      if(candidatos.length>1)return "Tem "+candidatos.length+" boletos de frete em aberto: "
+        +candidatos.slice(0,6).map(fr=>(fr.transportadora||"")+" NF "+(fr.nfAssociada||"s/n")+" vence "+(fr.vencimentoBoleto||"?")).join(", ")
+        +". Me diz a NF do que tu pagaste.";
+      const alvo=candidatos[0];
+      if(setFretes)setFretes(prev=>prev.map(fr=>fr.id===alvo.id?{...fr,pago:today()}:fr));
+      return "✅ Baixei o pagamento do boleto do frete "+(alvo.transportadora||"")+" (NF "+(alvo.nfAssociada||"s/n")+(alvo.valor?", "+alvo.valor:"")+") com data de hoje.";
+    }
+    // cobrança pro fornecedor X
+    if(/COBR|COBRANCA|MENSAGEM.*FORNECEDOR|WHATS/.test(q)){
+      const forn=acharFornecedorNaFrase(q);
+      if(!forn)return "Cobrar qual fornecedor? Me diz o nome que eu monto o texto.";
+      const abertos=(grupos||[]).filter(g=>g.fornecedor===forn&&statusGrupo(g)!=="recebido");
+      if(!abertos.length)return "Não tem pedido em aberto da "+forn+" pra cobrar. 🎉";
+      const linhas=abertos.map(g=>{
+        const ref=g.dataAprovacao||g.dataPedido;
+        const dias=ref?Math.max(0,Math.floor((Date.now()-iaData(ref))/86400000)):null;
+        return "• Cotação "+(g.numCotacao||"s/n")+(g.numeroPedido?", pedido "+g.numeroPedido:"")
+          +" — "+(g.valor||"sem valor")+" — "+statusGrupo(g)
+          +(dias!==null?", há "+dias+" dia(s)":"")
+          +(nfsDoGrupo(g).length?", NF "+nfsDoGrupo(g).join(", "):"");
+      });
+      return "Texto pronto pra colar no WhatsApp da "+forn+":\n\n"
+        +"Olá! Tudo bem? Sou o Leandro, da Master EPI. Pode me passar uma posição destes pedidos?\n"
+        +linhas.join("\n")
+        +"\nPreciso da previsão de faturamento/entrega, por favor. Obrigado!";
+    }
+    return null;
+  };
+  const enviar=async()=>{
+    const pergunta=texto.trim();
+    if(!pergunta||pensando)return;
+    setTexto("");
+    setMsgs(prev=>[...prev,{de:"eu",texto:pergunta}]);
+    const acao=comandoChegou(pergunta)||comandoGeral(pergunta);
+    if(acao){setMsgs(prev=>[...prev,{de:"ia",texto:acao}]);return;}
+    if(chaveGemini()){
+      setPensando(true);
+      try{
+        const resp=await responderGemini(pergunta);
+        setMsgs(prev=>[...prev,{de:"ia",texto:resp}]);
+      }catch(e){
+        setMsgs(prev=>[...prev,{de:"ia",texto:"Não consegui falar com o Gemini ("+e.message+"). Respondendo dos dados locais:\n\n"+responderLocal(pergunta)}]);
+      }finally{setPensando(false);}
+    }else{
+      setMsgs(prev=>[...prev,{de:"ia",texto:responderLocal(pergunta)}]);
+    }
+  };
+  const sugestoes=["O que pedir hoje?","Resumo de hoje","Aprovado sem NF?","NFs aguardando chegada","Próximos vencimentos"];
+  return(
+    <div>
+      <button onClick={()=>setAberto(!aberto)} title="Bate-papo com a IA que vê os dados do sistema"
+        style={{position:"fixed",right:18,bottom:18,zIndex:1300,background:"linear-gradient(135deg,#1a73e8,#9334e6)",color:"#fff",border:"none",borderRadius:28,padding:"12px 20px",cursor:"pointer",fontWeight:900,fontSize:14,boxShadow:"0 6px 24px rgba(0,0,0,0.5)"}}>
+        ✨ Pergunte à IA
+      </button>
+      {aberto&&(
+        <div onMouseDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}
+          style={{position:"fixed",right:14,bottom:74,zIndex:1300,width:"min(420px,94vw)",height:"min(600px,78vh)",background:"#111827",border:"1px solid #334155",borderRadius:16,display:"flex",flexDirection:"column",overflow:"hidden",boxShadow:"0 12px 40px rgba(0,0,0,0.6)"}}>
+          <div style={{background:"linear-gradient(135deg,#1a73e8,#9334e6)",padding:"12px 16px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <span style={{color:"#fff",fontWeight:900}}>✨ IA do Controle Diário</span>
+            <button onClick={()=>setAberto(false)} style={{background:"transparent",border:"none",color:"#fff",cursor:"pointer",fontSize:16,fontWeight:900}}>✕</button>
+          </div>
+          <div style={{flex:1,overflowY:"auto",padding:12,display:"flex",flexDirection:"column",gap:8}}>
+            {msgs.map((m,i)=>(
+              <div key={i} style={{alignSelf:m.de==="eu"?"flex-end":"flex-start",maxWidth:"88%",
+                background:m.de==="eu"?"#1a73e8":"#1e293b",color:"#fff",borderRadius:14,
+                padding:"9px 13px",fontSize:13,lineHeight:1.45,whiteSpace:"pre-wrap",wordBreak:"break-word"}}>
+                {m.texto}
+              </div>
+            ))}
+            {pensando&&<div style={{alignSelf:"flex-start",background:"#1e293b",color:"#94a3b8",borderRadius:14,padding:"9px 13px",fontSize:13}}>Pensando…</div>}
+            <div ref={fimRef}/>
+          </div>
+          <div style={{padding:"8px 12px 0",display:"flex",gap:6,flexWrap:"wrap"}}>
+            {sugestoes.map(s=>(
+              <button key={s} onClick={()=>{setTexto(s);}}
+                style={{background:"#0a0a0a",border:"1px solid #334155",color:"#c7d2fe",borderRadius:14,padding:"5px 11px",cursor:"pointer",fontSize:11.5}}>
+                {s}
+              </button>
+            ))}
+          </div>
+          <div style={{padding:12,display:"flex",gap:8}}>
+            <input value={texto} onChange={e=>setTexto(e.target.value)}
+              onKeyDown={e=>{if(e.key==="Enter")enviar();}}
+              placeholder="Pergunta sobre pedidos, NFs, itens..."
+              style={{flex:1,background:"#0a0a0a",border:"1px solid #334155",borderRadius:10,padding:"10px 12px",color:"#e2e8f0",fontSize:13}}/>
+            <button onClick={enviar} style={{background:"#1a73e8",color:"#fff",border:"none",borderRadius:10,padding:"10px 16px",cursor:"pointer",fontWeight:900}}>➤</button>
+          </div>
+          <div style={{padding:"0 12px 10px",color:"#64748b",fontSize:10.5}}>
+            {chaveGemini()?"Conversando com o Gemini, vendo os dados do sistema.":"Modo local: respondo dos dados do sistema. Com a chave Gemini nas configurações, converso livre."}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- Aba Notificações (alertas da IA) ----------
+// Visual do protótipo que o Leandro mandou, adaptado ao modelo Master:
+// cards de resumo clicáveis + tabela limpa de boletos com filtro.
+function AlertasIA({nfs,fretes,setFretes}){
+  const [datasBoleto,setDatasBoleto]=useState({});
+  const [detalhe,setDetalhe]=useState(null);
+  const [filtroTransp,setFiltroTransp]=useState("todas");
+  let grupos=[];
+  try{const d=JSON.parse(localStorage.getItem(STORAGE_PED_V2)||"[]");if(Array.isArray(d))grupos=d;}catch{}
+  const diasDesde=(data)=>{const d=iaData(data);return d===null?null:Math.floor((Date.now()-d)/86400000);};
+
+  const semNF=grupos.filter(g=>!g.chegouDia&&!nfsDoGrupo(g).length&&(g.dataAprovacao||g.numeroPedido)
+    &&(diasDesde(g.dataAprovacao||g.dataPedido)||0)>=7);
+  const semChegada=(nfs||[]).filter(n=>!n.chegou&&(diasDesde(n.emissao)||0)>=10);
+  const duplicatas=[];
+  for(const n of nfs||[])for(const dup of (n.xmlData&&n.xmlData.dups)||[]){
+    const d=iaData(dup.dVenc);
+    if(d!==null&&d>=Date.now()-86400000&&d<=Date.now()+2*86400000)
+      duplicatas.push({nf:n.numero,emitente:n.emitente,dVenc:dup.dVenc,vDup:dup.vDup,valor:iaNum(dup.vDup)||0});
+  }
+  let cal=CALENDARIO_DEFAULT;
+  try{const salvo=JSON.parse(localStorage.getItem(STORAGE_CAL_V1)||"null");if(salvo&&Object.keys(salvo).length)cal=salvo;}catch{}
+  const marcas=cal[getDiaAtual()]||[];
+  const boletosFrete=(fretes||[]).filter(fr=>fr.chegou&&!fr.pago);
+  const boletoPendente=boletosFrete.filter(fr=>(diasDesde(fr.chegou)||0)>=2&&!fr.vencimentoConfirmado);
+  const boletoVencendo=boletosFrete.filter(fr=>{
+    if(!fr.vencimentoConfirmado)return false;
+    const d=iaData(fr.vencimentoBoleto);return d!==null&&d<=Date.now()+2*86400000;
+  });
+  const transportadoras=[...new Set(boletoPendente.map(fr=>fr.transportadora||"Sem transportadora"))];
+  const nomeCurto=(nome)=>String(nome||"").split(" ").slice(0,2).join(" ");
+  const boletosFiltrados=filtroTransp==="todas"?boletoPendente
+    :boletoPendente.filter(fr=>(fr.transportadora||"Sem transportadora")===filtroTransp);
+
+  const cards=[
+    {id:"semNF",cor:"#ef4444",valor:semNF.length,rotulo:"Aprovados sem NF (+7d)",
+     sub:semNF.slice(0,4).map(g=>g.fornecedor).join(", ")||"nenhum",
+     detalhe:semNF.length?semNF.map(g=>g.fornecedor+" ("+(diasDesde(g.dataAprovacao||g.dataPedido)||0)+"d)").join(" · "):"Nenhum aprovado parado sem NF."},
+    {id:"semChegada",cor:"#f59e0b",valor:semChegada.length,rotulo:"NFs sem chegada (+10d)",
+     sub:semChegada.slice(0,3).map(n=>"NF "+n.numero).join(", ")||"nenhuma",
+     detalhe:semChegada.length?semChegada.slice(0,12).map(n=>"NF "+n.numero+" "+(n.emitente||"")+" ("+(diasDesde(n.emissao)||0)+"d)").join(" · ")
+       +(semChegada.length>12?" · e mais "+(semChegada.length-12):""):"Nenhuma NF faturada aguardando chegada há 10+ dias."},
+    {id:"duplicatas",cor:"#3b82f6",valor:duplicatas.length,rotulo:"Duplicatas vencendo",
+     sub:duplicatas.length?"Total "+fmtVal(String(duplicatas.reduce((s,d)=>s+d.valor,0))):"nenhuma agora",
+     detalhe:duplicatas.length?duplicatas.map(d=>"NF "+d.nf+" vence "+d.dVenc+" ("+d.vDup+")").join(" · "):"Nenhuma duplicata vencendo hoje/amanhã."},
+    {id:"dia",cor:"#f97316",valor:DIAS_LABEL[getDiaAtual()],rotulo:"Dia de pedir",pequeno:true,
+     sub:marcas.join(", ")||"sem fornecedor no calendário",
+     detalhe:marcas.length?"Fornecedores de hoje: "+marcas.join(", ")+". Pergunta no ✨ o que pedir hoje.":"Hoje não tem fornecedor no calendário de compras."},
+  ];
+  const cardAberto=cards.find(c=>c.id===detalhe);
+  const titulo={fontSize:12,textTransform:"uppercase",letterSpacing:0.5,color:"#94a3b8",marginBottom:12,fontWeight:700};
+  return(
+    <div>
+      <div style={titulo}>✦ Alertas da IA <span style={{fontWeight:400,textTransform:"none"}}>(clique em um card para ver os detalhes)</span></div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(210px,1fr))",gap:14,marginBottom:14}}>
+        {cards.map(c=>(
+          <div key={c.id} onClick={()=>setDetalhe(detalhe===c.id?null:c.id)}
+            style={{background:detalhe===c.id?"#1e222b":"#171a21",border:"1px solid #2a2f3a",borderLeft:"3px solid "+c.cor,borderRadius:8,padding:16,cursor:"pointer"}}>
+            <div style={{fontSize:c.pequeno?20:26,fontWeight:700,color:c.cor,marginBottom:4,padding:c.pequeno?"4px 0":0}}>{c.valor}</div>
+            <div style={{fontSize:13,fontWeight:600,color:"#e2e8f0"}}>{c.rotulo}</div>
+            <div style={{fontSize:12,color:"#94a3b8",marginTop:4,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{c.sub}</div>
+          </div>
+        ))}
+      </div>
+      {cardAberto&&(
+        <div style={{background:"#171a21",border:"1px solid #2a2f3a",borderRadius:8,padding:"12px 16px",marginBottom:24,fontSize:13,color:"#cbd5e1",lineHeight:1.55}}>
+          <strong style={{color:"#e2e8f0"}}>{cardAberto.rotulo}:</strong> {cardAberto.detalhe}
+        </div>
+      )}
+
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12,flexWrap:"wrap",gap:10}}>
+        <div style={{...titulo,margin:0}}>Boletos de frete — pendentes de vencimento ({boletoPendente.length})</div>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+          {["todas",...transportadoras].map(t=>(
+            <button key={t} onClick={()=>setFiltroTransp(t)}
+              style={{background:filtroTransp===t?"#cc0000":"#171a21",border:"1px solid "+(filtroTransp===t?"#cc0000":"#2a2f3a"),
+                color:filtroTransp===t?"#fff":"#94a3b8",padding:"6px 14px",borderRadius:20,fontSize:12,cursor:"pointer",fontWeight:600}}>
+              {t==="todas"?"Todas ("+boletoPendente.length+")":nomeCurto(t)+" ("+boletoPendente.filter(fr=>(fr.transportadora||"Sem transportadora")===t).length+")"}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div style={{background:"#171a21",border:"1px solid #2a2f3a",borderRadius:8,overflowX:"auto",marginBottom:24}}>
+        <table style={{width:"100%",borderCollapse:"collapse",textAlign:"left",minWidth:720}}>
+          <thead><tr>
+            {["Transportadora","Nota Fiscal","Chegada","Valor","Informar vencimento"].map((h,i)=>(
+              <th key={h} style={{background:"#12151b",color:"#94a3b8",fontSize:11,textTransform:"uppercase",letterSpacing:0.5,padding:"12px 16px",borderBottom:"1px solid #2a2f3a",textAlign:i===4?"right":"left"}}>{h}</th>
+            ))}
+          </tr></thead>
+          <tbody>
+            {boletosFiltrados.map(fr=>(
+              <tr key={fr.id}>
+                <td style={{padding:"12px 16px",borderBottom:"1px solid #2a2f3a"}}>
+                  <div style={{fontWeight:600,color:"#e2e8f0"}}>{nomeCurto(fr.transportadora)||"—"}</div>
+                  <div style={{fontSize:11,color:"#94a3b8"}}>{fr.transportadora||""}</div>
+                </td>
+                <td style={{padding:"12px 16px",borderBottom:"1px solid #2a2f3a",color:"#e2e8f0"}}>
+                  {fr.nfAssociada?"NF "+fr.nfAssociada:<span style={{background:"rgba(245,158,11,0.15)",color:"#f59e0b",padding:"3px 8px",borderRadius:4,fontSize:11,fontWeight:600}}>s/n</span>}
+                </td>
+                <td style={{padding:"12px 16px",borderBottom:"1px solid #2a2f3a",color:"#e2e8f0"}}>{fr.chegou}</td>
+                <td style={{padding:"12px 16px",borderBottom:"1px solid #2a2f3a",color:"#e2e8f0",fontWeight:600}}>{fr.valor||"—"}</td>
+                <td style={{padding:"12px 16px",borderBottom:"1px solid #2a2f3a"}}>
+                  <div style={{display:"flex",alignItems:"center",gap:8,justifyContent:"flex-end"}}>
+                    <input type="date" value={datasBoleto[fr.id]||""}
+                      onChange={e=>setDatasBoleto(prev=>({...prev,[fr.id]:e.target.value}))}
+                      style={{background:"#0f1115",border:"1px solid #2a2f3a",color:"#e2e8f0",padding:"6px 10px",borderRadius:6,fontSize:12,colorScheme:"dark"}}/>
+                    <button disabled={!datasBoleto[fr.id]}
+                      onClick={()=>{
+                        const [ano,mes,dia]=datasBoleto[fr.id].split("-");
+                        if(setFretes)setFretes(prev=>prev.map(f=>f.id===fr.id?{...f,vencimentoBoleto:dia+"/"+mes+"/"+ano,vencimentoConfirmado:true}:f));
+                      }}
+                      style={{background:datasBoleto[fr.id]?"#2563eb":"#2a2f3a",color:"#fff",border:"none",padding:"7px 14px",borderRadius:6,fontSize:12,fontWeight:600,cursor:datasBoleto[fr.id]?"pointer":"default"}}>
+                      Salvar
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+            {!boletosFiltrados.length&&(
+              <tr><td colSpan={5} style={{padding:"22px 16px",color:"#94a3b8",textAlign:"center"}}>
+                🎉 Nenhum boleto de frete aguardando vencimento.
+              </td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {boletoVencendo.length>0&&(
+        <div>
+          <div style={titulo}>Boletos de frete vencendo — dar baixa no pagamento</div>
+          {boletoVencendo.map(fr=>(
+            <div key={"pag-"+fr.id} style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:9,background:"#171a21",border:"1px solid #7f1d1d",borderRadius:8,padding:"10px 14px"}}>
+              <span style={{color:"#fca5a5",fontSize:13,fontWeight:600,flex:1}}>
+                🧾 {fr.transportadora||"Frete"} · NF {fr.nfAssociada||"s/n"} · vence {fr.vencimentoBoleto}{fr.valor?" · "+fr.valor:""}
+              </span>
+              <button onClick={()=>{if(setFretes)setFretes(prev=>prev.map(f=>f.id===fr.id?{...f,pago:today()}:f));}}
+                style={{background:"#059669",border:"none",borderRadius:6,color:"#fff",padding:"7px 14px",cursor:"pointer",fontWeight:700,fontSize:12.5}}>
+                ✅ Dar baixa no pagamento
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ---------- Aba Pedidos ----------
 function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, highlightPedido, onHighlightPedidoDone, onChegouApply}) {
   const [grupos, setGrupos] = useState([]);
@@ -3513,6 +4044,7 @@ function PedidosTab({sheetsUrl, nfs, setNfs, fretes, setFretes, navegarParaNF, h
   const pedStatus = useAutoSave(STORAGE_PED_V2, grupos);
   const solStatus = useAutoSave(STORAGE_SOL_V2, solicitacoes);
   useAutoCloudSync(STORAGE_PED_V2, sheetsUrl, setGrupos);
+  useEffect(()=>{const h=(e)=>{if(Array.isArray(e.detail))setGrupos(e.detail);};window.addEventListener("ia-pedidos-atualizar",h);return ()=>window.removeEventListener("ia-pedidos-atualizar",h);},[]);
   useAutoCloudSync(STORAGE_SOL_V2, sheetsUrl, setSolicitacoes);
   useAutoCloudSync(STORAGE_FORN_V1, sheetsUrl, setExtras);
   const pedidoRefs = useRef({});
