@@ -1336,7 +1336,7 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
   };
 
   const handleXMLFiles=(files)=>{
-    let ok=0,criadas=0,ultima=null;
+    let ok=0,ultima=null;const ignoradas=[];
     const promises=[...files].map(file=>new Promise(resolve=>{
       const reader=new FileReader();
       reader.onload=e=>{
@@ -1345,16 +1345,11 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
         setNfs(prev=>{
           const idx=prev.findIndex(n=>n.numero.trim()===xmlData.numero.trim());
           if(idx===-1){
-            // NF ainda não existia: cria direto do XML
-            criadas++;
-            const nova={id:Date.now()+Math.random(),numero:xmlData.numero,
-              emissao:xmlData.emissao,emitente:xmlData.emitente,
-              natureza:xmlData.natureza,valor:xmlData.valor,
-              pedido:xmlData.itens?.[0]?.pedido||"",obs:"",chegou:"",
-              dataCadastro:today(),xmlData};
-            ultima=nova;
+            // XML só associa com NF que já está na lista (colada do Linx).
+            // Não cria NF nova: senão jogar uma pasta de XMLs puxa tudo.
+            ignoradas.push(xmlData.numero);
             resolve();
-            return [nova,...prev];
+            return prev;
           }
           ok++;
           const updated=[...prev];
@@ -1372,9 +1367,9 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
       reader.readAsText(file);
     }));
     Promise.all(promises).then(()=>{
-      setTimeout(()=>showToast(`✅ ${ok+criadas} XML(s) importado(s)${criadas>0?" · "+criadas+" NF(s) criada(s)":""}`),200);
-      // abre a DANFE da NF importada, igual à conversão em PDF
-      if(ultima)setDanfeNf(ultima);
+      setTimeout(()=>showToast(`✅ ${ok} XML(s) associado(s) à lista${ignoradas.length?" · "+ignoradas.length+" ignorado(s) por não estar na lista: "+ignoradas.slice(0,5).join(", ")+(ignoradas.length>5?"...":""):""}`),200);
+      // abre a DANFE só quando importa um XML de cada vez
+      if(ultima&&ok===1)setDanfeNf(ultima);
     });
   };
 
@@ -1481,6 +1476,7 @@ function NfTab({nfs,setNfs,fretes,setFretes,highlightNF,onHighlightDone,navegarP
         <button onClick={()=>{setShowPaste(!showPaste);setShowForm(false);}} style={{background:showPaste?"#990000":"#cc0000",color:"#fff",border:"none",padding:"9px 18px",borderRadius:8,cursor:"pointer",fontWeight:600,fontSize:13}}>📋 Colar Lista</button>
         <button onClick={()=>xmlRef.current.click()} style={{background:"#1a0a0a",color:"#ff9999",border:"1px solid #cc0000",padding:"9px 18px",borderRadius:8,cursor:"pointer",fontWeight:600,fontSize:13}}>📎 Importar XML(s)</button>
         <input ref={xmlRef} type="file" accept=".xml" multiple style={{display:"none"}} onChange={e=>{handleXMLFiles(e.target.files);e.target.value="";}}/>
+        <button onClick={()=>{const pend=nfs.filter(n=>!n.chegou);const fin=nfs.length-pend.length;if(!pend.length)return alert("Não tem NF pendente pra apagar. As "+fin+" finalizada(s) ficam.");if(!confirm("Apagar as "+pend.length+" NFs PENDENTES?\n\nAs "+fin+" finalizada(s) (já chegaram) NÃO são apagadas. Pedidos e fretes também ficam."))return;if(!confirm("Tem certeza? Não tem como desfazer sem backup."))return;setNfs(prev=>prev.filter(n=>n.chegou));showToast("🗑 "+pend.length+" NF(s) pendente(s) apagada(s) · finalizadas mantidas");}} style={{background:"transparent",color:"#f87171",border:"1px solid #7f1d1d",padding:"9px 18px",borderRadius:8,cursor:"pointer",fontWeight:600,fontSize:13}}>🗑 Apagar NFs pendentes</button>
         <button onClick={()=>{setShowForm(!showForm);setShowPaste(false);setEditId(null);setForm({numero:"",emissao:"",emitente:"",natureza:"",valor:"",pedido:"",obs:"",chegou:""});}} style={{background:"#141414",color:"#e2e8f0",border:"1px solid #2a2a2a",padding:"9px 18px",borderRadius:8,cursor:"pointer",fontWeight:600,fontSize:13}}>+ Manual</button>
       </div>
       {showPaste&&(
